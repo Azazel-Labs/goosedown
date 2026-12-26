@@ -46,7 +46,7 @@ var next: u16[256] = [0; 256];
 var weights: u8[256] = [0; 256];
 
 struct Frame { header: i64, content: i64, window: i64, checksum: bool, known: bool }
-struct Reader { p: i64, ll: u64, ml: u64, of: u64, r1: u32, r2: u32, r3: u32, stepped: i64 }
+struct Reader { p: i64, ll: u64, ml: u64, of: u64, r1: u32, r2: u32, r3: u32 }
 // A sequence that was read, but is still to be done.
 struct Left { ll: i64, ml: i64, off: i64 }
 struct Writer { at: i64, lit: i64, r1: u32, r2: u32, r3: u32 }
@@ -476,30 +476,13 @@ fn sequence_table<N, V>(src: const u8[:], mode: i64, table: N&, log: i64&, max_l
 
 // ------------------------------------------------------------------------------------------------ sequences
 
-// All ones if a and b, which are less than 2^63, are the same, otherwise zero.
-inline fn same(a: u64, b: u64) -> u32 { ((((a ^ b) as! i64) - 1) >> 63) as! u32 }
-
-// The offset that a sequence means, and what the last three then are.
-inline fn offset(value: u64, ll: u64, r1: u32&, r2: u32&, r3: u32&) -> u32 {
-    if value > 3 {
-        r3 = r2;
-        r2 = r1;
-        r1 = (value - 3) as! u32;
-        return r1;
-    }
-    // One of the last three, or if there are no literals the second, the third, or one less than the first.
-    // No branches here: which it is cannot be guessed.
-    let which = value + (same(ll, 0) & 1);
-    let is1 = same(which, 1);
-    let is2 = same(which, 2);
-    let is3 = same(which, 3);
-    let is4 = same(which, 4);
-    let off = (r1 & is1) | (r2 & is2) | (r3 & is3) | ((r1 - 1) & is4);
-    let keep3 = is1 | is2;
-    r3 = (r3 & keep3) | (r2 & ~keep3);
-    r2 = (r2 & is1) | (r1 & ~is1);
-    r1 = off;
-    return off;
+// The offset that a sequence means where it is one of the last three, r1 to r3, or if there are no literals the second,
+// the third, or one less than the first. No branches here: which it is cannot be guessed. Gives what the three then are.
+inline fn again(value: u64, ll: u64, r1: u32, r2: u32, r3: u32) -> u32, u32, u32 {
+    let which = value + (if ll == 0 { 1 as u64 } else { 0 as u64 });
+    let all: u32[4] = [r1, r2, r3, r1 - 1];
+    let off = all[((which - 1) & 3) as! i64];
+    return off, if which == 1 { r2 } else { r1 }, if which <= 2 { r3 } else { r2 };
 }
 
 // What to multiply the first bytes of a run of 1 to 7 by, for eight bytes of the run.
@@ -516,6 +499,7 @@ fn careful(dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, s: const Lef
     let ml = s.ml;
     let mid = at + ll;
     let from = mid - s.off;
+    if from < 0 || from >= mid { return E_CORRUPT; }
     w.at = mid + ml;
     w.lit = lit + ll;
     if mid + ml > dst.len { return E_SMALL; }
@@ -528,61 +512,97 @@ fn careful(dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, s: const Lef
     return 0;
 }
 
-// Reads n sequences, and does each. dst is one frame's output, in which w.at is where to go on. Gives how many are
-// left: it stops after reading one that it cannot do, which is then in `rest`. There is no call in here, not even for
-// that one, as then most of what the loop keeps in registers would not be.
+// Reads one sequence, wherever it is and however many bits it has. After the last one the states do not step.
+fn read_one(t: const Tables&, src: const u8[:], r: Reader&, s: Left&, last: bool) {
+    let l = t.ll[(r.ll & 511) as! i64];
+    let m = t.ml[(r.ml & 511) as! i64];
+    let o = t.of[(r.of & 255) as! i64];
+    var p = r.p;
+    inline fn take(n: u64) -> u64 {
+        let v = top(bits(src, p), n);
+        p -= n as! i64;
+        v
+    }
+    let value = (o >> 32) + take((o >> 8) & 63);
+    s.ml = (((m >> 32) + take((m >> 8) & 63)) & 0xffffffff) as! i64;
+    let ll = ((l >> 32) + take((l >> 8) & 63)) & 0xffffffff;
+    s.ll = ll as! i64;
+    if !last {
+        r.ll = ((l >> 16) & 0xfff) + take((l >> 28) & 15);
+        r.ml = ((m >> 16) & 0xfff) + take((m >> 28) & 15);
+        r.of = ((o >> 16) & 0xfff) + take((o >> 28) & 15);
+    }
+    r.p = p;
+    if value > 3 {
+        r.r3 = r.r2;
+        r.r2 = r.r1;
+        r.r1 = (value - 3) as! u32;
+    } else {
+        let a, b, c = again(value, ll, r.r1, r.r2, r.r3);
+        r.r1 = a; r.r2 = b; r.r3 = c;
+    }
+    s.off = r.r1 as i64;
+}
+
+// Reads sequences, and does each, until one of n is left. dst is one frame's output, in which w.at is where to go on.
+// Gives how many are left. It also stops at one that it cannot do: in front of it if it has too many bits for one read,
+// or else behind it, with it in `rest`. There is no call in here, not even for those, as then most of what the loop
+// keeps in registers would not be.
 simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
     var at = w.at;
     var lit = w.lit;
     // How far the copies that write or read too much may go.
     let dst_most = dst.len - WILD;
     let lit_most = lits.len - WILD;
-    if at < 0 || lit < 0 { return E_CORRUPT; }
+    let src_most = src.len - 8;
+    if at < 0 || lit < 0 || src_most < 0 { return E_CORRUPT; }
     var p = r.p;
     var s_ll = r.ll; var s_ml = r.ml; var s_of = r.of;
-    var r1 = r.r1; var r2 = r.r2; var r3 = r.r3;
-    var stepped = 0;
+    // The last two offsets are together in one, as there are few registers. The very last is in the lower half.
+    var r12 = r.r2 as u64 << 32 | r.r1;
+    var r3 = r.r3;
     var left = n;
-    while left > 0 {
-        left -= 1;
+    while left > 1 {
         let l = t.ll[(s_ll & 511) as! i64];
         let m = t.ml[(s_ml & 511) as! i64];
         let o = t.of[(s_of & 255) as! i64];
-        // The two counts, which are at most 89 and 63, cannot carry into what is next to them.
-        let counts = l + m + o;
-        let extra = (counts >> 8) & 255;
-        let total = counts & 255;
+        // The count of all bits, which is at most 89 and does not carry into what is next to it.
+        let total = (l + m + o) & 255;
+        if total > 57 { break; }
         let e = eight(p);
-        if e < 0 || e > src.len - 8 { return E_CORRUPT; }
-        let v = bits_at(src, e, p);
+        if e < 0 || e > src_most { left = E_CORRUPT; break; }
+        // All of them, from the last one on.
+        var x = bits_at(src, e, p) >> ((0 - total) & 63);
         p -= total as! i64;
-        // The states' bits are the last ones, with the offset's lowest.
-        var last = v >> ((0 - total) & 63);
-        var v_ml = v << ((o >> 8) & 63);
-        if total > 57 {
-            last = bits(src, p + (total - extra) as! i64) >> ((extra - total) & 63);
-            v_ml = bits(src, p + (total - ((o >> 8) & 63)) as! i64);
+        left -= 1;
+        inline fn take(n: u64) -> u64 {
+            let v = low(x, n);
+            x >>= n & 63;
+            v
         }
-        stepped = (total - extra) as! i64;
-        let of_value = (o >> 32) + top(v, o >> 8);
-        let ml = (((m >> 32) + top(v_ml, m >> 8)) & 0xffffffff) as! i64;
-        let ll_value = (l >> 32) + top(v_ml << ((m >> 8) & 63), l >> 8);
-        let ll = (ll_value & 0xffffffff) as! i64;
-        let of_bits = (o >> 28) & 15;
-        let ml_bits = (m >> 28) & 15;
-        let ll_bits = (l >> 28) & 15;
-        s_of = ((o >> 16) & 0xfff) + low(last, of_bits);
-        last >>= of_bits;
-        s_ml = ((m >> 16) & 0xfff) + low(last, ml_bits);
-        last >>= ml_bits;
-        s_ll = ((l >> 16) & 0xfff) + low(last, ll_bits);
-        let off = offset(of_value, ll_value, r1, r2, r3) as i64;
+        s_of = ((o >> 16) & 0xfff) + take((o >> 28) & 15);
+        s_ml = ((m >> 16) & 0xfff) + take((m >> 28) & 15);
+        s_ll = ((l >> 16) & 0xfff) + take((l >> 28) & 15);
+        let ll_value = ((l >> 32) + take((l >> 8) & 63)) & 0xffffffff;
+        let ll = ll_value as! i64;
+        let ml = (((m >> 32) + take((m >> 8) & 63)) & 0xffffffff) as! i64;
+        let value = (o >> 32) + low(x, (o >> 8) & 63);
+        if value > 3 {
+            r3 = (r12 >> 32) as! u32;
+            r12 = r12 << 32 | (value - 3);
+        } else {
+            let a, b, c = again(value, ll_value, (r12 & 0xffffffff) as! u32, (r12 >> 32) as! u32, r3);
+            r12 = b as u64 << 32 | a;
+            r3 = c;
+        }
+        let off = (r12 & 0xffffffff) as! i64;
 
         let mid = at + ll;
         let end = mid + ml;
         let next = lit + ll;
         let from = mid - off;
-        if from < 0 || from >= mid { return E_CORRUPT; }
+        // By the way that all else leaves: returning here, LLVM would do less of the above, but keep more of it around.
+        if from < 0 || from >= mid { left = E_CORRUPT; break; }
         if end <= dst_most && next <= lit_most && next <= lit_end && mid <= end && at <= mid && lit <= next && at >= 0 && lit >= 0 {
             copy16(dst, at, lits, lit);
             copy16(dst, at + 16, lits, lit + 16);
@@ -618,8 +638,7 @@ simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:],
     }
     r.p = p;
     r.ll = s_ll; r.ml = s_ml; r.of = s_of;
-    r.stepped = stepped;
-    r.r1 = r1; r.r2 = r2; r.r3 = r3;
+    r.r1 = (r12 & 0xffffffff) as! u32; r.r2 = (r12 >> 32) as! u32; r.r3 = r3;
     w.at = at; w.lit = lit;
     return left;
 }
@@ -662,7 +681,7 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
         at += c;
         if at >= end { return E_CORRUPT; }
 
-        var r = Reader { stream_top(src, end), 0, 0, 0, w.r1, w.r2, w.r3, 0 };
+        var r = Reader { stream_top(src, end), 0, 0, 0, w.r1, w.r2, w.r3 };
         if r.p < over(at) + ll_log + of_log + ml_log { return E_CORRUPT; }
         // 26 bits at most.
         let first = bits(src, r.p);
@@ -675,14 +694,14 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
         while n > 0 {
             n = read_and_run(tables, src, r, dst, lits, lit_end, w, rest, n);
             if n < 0 { return n; }
-            if rest.off > 0 {
-                let err = careful(dst, lits, lit_end, w, rest);
-                if err < 0 { return err; }
-                rest.off = 0;
+            if rest.off == 0 {
+                read_one(tables, src, r, rest, n == 1);
+                n -= 1;
             }
+            let err = careful(dst, lits, lit_end, w, rest);
+            if err < 0 { return err; }
+            rest.off = 0;
         }
-        // After the last one the states do not step.
-        r.p += r.stepped;
         if r.p != over(at) { return E_CORRUPT; }
         w.r1 = r.r1; w.r2 = r.r2; w.r3 = r.r3;
     }
