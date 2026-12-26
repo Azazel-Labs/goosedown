@@ -670,10 +670,16 @@ simd fn put_stream(codes: const u64[256]&, lits: const u8[:], out: u8[:], from: 
     // Four codes of eleven bits, and seven bits that were left, fit.
     while i >= 4 && i <= lits.len {
         let b = lits[i - 4..i];
-        put(b[3]);
-        put(b[2]);
-        put(b[1]);
-        put(b[0]);
+        // First two and two together, so that only the last step waits for those before.
+        let e3 = codes[b[3]];
+        let e2 = codes[b[2]];
+        let e1 = codes[b[1]];
+        let e0 = codes[b[0]];
+        let late = e1 + e0;
+        let four = ((e3 >> (e2 & 63) | e2) >> (late & 63)) | (e1 >> (e0 & 63) | e0);
+        let bits = e3 + e2 + late;
+        acc = acc >> (bits & 63) | four;
+        n += bits;
         flush();
         i -= 4;
     }
@@ -748,6 +754,8 @@ fn put_literals(lits: const u8[:], out: u8[:]) -> i64 {
 
 // Finds the codes of the first n of `seqs`, and how often each is.
 simd fn count_codes(seqs: Seq[32768]&, n: i64, lls: i64[64]&, mls: i64[64]&, ofs: i64[64]&) {
+    // Every other one apart, as the same code again would have to wait for itself.
+    var all: u32[384] = [0; 384];
     for i in n {
         let k = i & 32767;
         let s = seqs[k];
@@ -756,9 +764,15 @@ simd fn count_codes(seqs: Seq[32768]&, n: i64, lls: i64[64]&, mls: i64[64]&, ofs
         let m = if b < 128 { ML_CODE[b & 127] as i64 } else { ilog2(b) + 36 };
         let o = ilog2(s.of) & 31;
         seqs[k].codes = (o | m << 8 | l << 16) as! u32;
-        lls[l & 63] += 1;
-        mls[m & 63] += 1;
-        ofs[o] += 1;
+        let half = (i & 1) << 6;
+        all[half + (l & 63)] += 1;
+        all[half + (m & 63) + 128] += 1;
+        all[half + o + 256] += 1;
+    }
+    for k in 64 {
+        lls[k] = all[k] as i64 + all[k + 64];
+        mls[k] = all[k + 128] as i64 + all[k + 192];
+        ofs[k] = all[k + 256] as i64 + all[k + 320];
     }
 }
 
