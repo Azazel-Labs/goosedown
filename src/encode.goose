@@ -76,18 +76,17 @@ inline fn word32(src: const u8[:], at: i64) -> u32 {
     b[0] | b[1] as u32 << 8 | b[2] as u32 << 16 | b[3] as u32 << 24
 }
 
-// How many bytes from `a` on are as those from `b` on, which is further, up to `end`.
-inline fn same_bytes(src: const u8[:], a: i64, b: i64, end: i64) -> i64 {
+// How many bytes from `a` on are as those from `b` on, which is further.
+inline fn same_bytes(src: const u8[:], a: i64, b: i64) -> i64 {
     var x = a;
     var y = b;
-    while y <= end - 8 {
-        if x < 0 || x > src.len - 8 || y < 0 || y > src.len - 8 { break; }
+    while x >= 0 && x <= y && y <= src.len - 8 {
         let diff = word(src, x) ^ word(src, y);
         if diff != 0 { return y - b + (ctz(diff) >> 3); }
         x += 8;
         y += 8;
     }
-    while y < end && x >= 0 && x < src.len && y >= 0 && y < src.len && src[x] == src[y] { x += 1; y += 1; }
+    while x >= 0 && x <= y && y < src.len && src[x] == src[y] { x += 1; y += 1; }
     y - b
 }
 
@@ -107,21 +106,23 @@ inline fn note(seqs: Seq[32768]&, lits: u8[:], src: const u8[:], from: i64, ll: 
     lit += ll;
 }
 
-inline fn hash4(v: u64, log: i64) -> i64 { ((((v & 0xffffffff) * 2654435761) & 0xffffffff) >> (32 - log)) as! i64 }
-inline fn hash5(v: u64, log: i64) -> i64 { (((v << 24) * 889523592379) >> (64 - log)) as! i64 }
-inline fn hash7(v: u64, log: i64) -> i64 { (((v << 8) * 58295818150454627) >> (64 - log)) as! i64 }
+// Of the lowest 5, 7 and 8 bytes. The factors have the zeros that shift the others out: shifting v itself would have
+// LLVM load it in pieces.
+inline fn hash5(v: u64, log: i64) -> i64 { ((v * 14923729446438436864) >> (64 - log)) as! i64 }
+inline fn hash7(v: u64, log: i64) -> i64 { ((v * 14923729446516384512) >> (64 - log)) as! i64 }
 inline fn hash8(v: u64, log: i64) -> i64 { ((v * 0xCF1BBCDCB7A56463) >> (64 - log)) as! i64 }
 
 // One table, one look at each place, and longer and longer steps where nothing is found.
-simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], src: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
+simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
+    // Nothing here looks further than the block.
+    let src = whole[..end];
     var r1 = f.r1;
     var r2 = f.r2;
     var n = 0;
     var lit = 0;
     var anchor = from;
     var at = if from == 0 { 1 } else { from };
-    while at <= end - 16 {
-        if at < 0 || at > src.len - 16 { break; }
+    while at >= 0 && at <= src.len - 16 {
         let v = word(src, at);
         let h = hash7(v, log) & 65535;
         let c = table[h] as i64;
@@ -131,12 +132,12 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], src: const
         var of = 1;
         if r1 > 0 && back >= 0 && back <= src.len - 8 && word32(src, back) == (v >> 8) as! u32 {
             at += 1;
-            ml = 4 + same_bytes(src, back + 4, at + 4, end);
+            ml = 4 + same_bytes(src, back + 4, at + 4);
         } else if c < at && at - c <= window && word32(src, c) == v as! u32 {
             var m = c;
             var start = at;
-            while start > anchor && m > 0 && start <= src.len && src[start - 1] == src[m - 1] { start -= 1; m -= 1; }
-            ml = at - start + 4 + same_bytes(src, c + 4, at + 4, end);
+            while start > anchor && m > 0 && src[start - 1] == src[m - 1] { start -= 1; m -= 1; }
+            ml = at - start + 4 + same_bytes(src, c + 4, at + 4);
             at = start;
             r2 = r1;
             r1 = at - m;
@@ -149,13 +150,13 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], src: const
         let inside = at + 2;
         at += ml;
         anchor = at;
-        if at > end - 16 || inside < 0 || inside > src.len - 8 { break; }
+        if at > src.len - 16 || inside < 0 || inside > src.len - 8 { break; }
         table[hash7(word(src, inside), log) & 65535] = inside as! u32;
-        if at < 2 || at > src.len - 16 { break; }
+        if at < 2 { break; }
         table[hash7(word(src, at - 2), log) & 65535] = (at - 2) as! u32;
         // The offset before the last one is common right behind a match.
-        while r2 > 0 && at <= end - 16 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
-            let len = 4 + same_bytes(src, at - r2 + 4, at + 4, end);
+        while r2 > 0 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
+            let len = 4 + same_bytes(src, at - r2 + 4, at + 4);
             let t = r1; r1 = r2; r2 = t;
             table[hash7(word(src, at), log) & 65535] = at as! u32;
             note(seqs, lits, src, at, 0, len, 1, n, lit);
@@ -172,7 +173,9 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], src: const
 }
 
 // Two tables: a match of eight bytes is worth more than one of five.
-simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, lits: u8[:], src: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
+simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, lits: u8[:], whole: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
+    // Nothing here looks further than the block.
+    let src = whole[..end];
     var r1 = f.r1;
     var r2 = f.r2;
     var n = 0;
@@ -180,8 +183,7 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
     var anchor = from;
     var at = if from == 0 { 1 } else { from };
     let long_log = log + 1;
-    while at <= end - 16 {
-        if at < 0 || at > src.len - 16 { break; }
+    while at >= 0 && at <= src.len - 16 {
         let v = word(src, at);
         let hs = hash5(v, log) & 65535;
         let hl = hash8(v, long_log) & 131071;
@@ -194,12 +196,12 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
         var of = 1;
         if r1 > 0 && back >= 0 && back <= src.len - 8 && word32(src, back) == (v >> 8) as! u32 {
             at += 1;
-            ml = 4 + same_bytes(src, back + 4, at + 4, end);
+            ml = 4 + same_bytes(src, back + 4, at + 4);
         } else {
             var m = cl;
             var len = 0;
             if cl < at && at - cl <= window && word(src, cl) == v {
-                len = 8 + same_bytes(src, cl + 8, at + 8, end);
+                len = 8 + same_bytes(src, cl + 8, at + 8);
             } else if cs < at && at - cs <= window && word32(src, cs) == v as! u32 {
                 // One further on there may be a long one.
                 let v1 = word(src, at + 1);
@@ -209,16 +211,16 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
                 if c1 < at && at + 1 - c1 <= window && word(src, c1) == v1 {
                     at += 1;
                     m = c1;
-                    len = 8 + same_bytes(src, c1 + 8, at + 8, end);
+                    len = 8 + same_bytes(src, c1 + 8, at + 8);
                 } else {
                     m = cs;
-                    len = 4 + same_bytes(src, cs + 4, at + 4, end);
+                    len = 4 + same_bytes(src, cs + 4, at + 4);
                 }
             } else {
                 at += 1 + ((at - anchor) >> 8);
                 continue;
             }
-            while at > anchor && m > 0 && at <= src.len && src[at - 1] == src[m - 1] { at -= 1; m -= 1; len += 1; }
+            while at > anchor && m > 0 && src[at - 1] == src[m - 1] { at -= 1; m -= 1; len += 1; }
             ml = len;
             r2 = r1;
             r1 = at - m;
@@ -228,15 +230,15 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
         let inside = at + 2;
         at += ml;
         anchor = at;
-        if at > end - 16 || inside < 0 || inside > src.len - 8 { break; }
+        if at > src.len - 16 || inside < 0 || inside > src.len - 8 { break; }
         let vi = word(src, inside);
         short[hash5(vi, log) & 65535] = inside as! u32;
         long[hash8(vi, long_log) & 131071] = inside as! u32;
-        if at < 2 || at > src.len - 16 { break; }
+        if at < 2 { break; }
         long[hash8(word(src, at - 2), long_log) & 131071] = (at - 2) as! u32;
         short[hash5(word(src, at - 1), log) & 65535] = (at - 1) as! u32;
-        while r2 > 0 && at <= end - 16 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
-            let len = 4 + same_bytes(src, at - r2 + 4, at + 4, end);
+        while r2 > 0 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
+            let len = 4 + same_bytes(src, at - r2 + 4, at + 4);
             let t = r1; r1 = r2; r2 = t;
             let w = word(src, at);
             short[hash5(w, log) & 65535] = at as! u32;
