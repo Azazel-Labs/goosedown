@@ -3,3 +3,4 @@ Cargo.lock
 gosling-cache
 .cargo
 examples/dbg.*
+examples/*.goose

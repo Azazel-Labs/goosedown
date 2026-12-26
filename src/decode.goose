@@ -587,16 +587,18 @@ simd fn run_sequences(seqs: const Seq[256]&, dst: u8[:], lits: const u8[:], lit_
         if from < 0 || from >= mid { return E_CORRUPT; }
         if end <= dst_most && next <= lit_most && next <= lit_end && mid <= end && at <= mid && lit <= next && at >= 0 && lit >= 0 {
             copy16(dst, at, lits, lit);
-            if ll > 16 {
-                var to = at + 16;
-                var fr = lit + 16;
+            copy16(dst, at + 16, lits, lit + 16);
+            if ll > 32 {
+                var to = at + 32;
+                var fr = lit + 32;
                 while to < mid && fr < next { copy16(dst, to, lits, fr); to += 16; fr += 16; }
             }
             if off >= 16 {
                 copy16(dst, mid, dst, from);
-                if ml > 16 {
-                    var to = mid + 16;
-                    var fr = from + 16;
+                copy16(dst, mid + 16, dst, from + 16);
+                if ml > 32 {
+                    var to = mid + 32;
+                    var fr = from + 32;
                     while to < end && fr <= to { copy16(dst, to, dst, fr); to += 16; fr += 16; }
                 }
             } else {
