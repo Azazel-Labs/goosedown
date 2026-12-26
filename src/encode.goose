@@ -114,56 +114,71 @@ inline fn hash8(v: u64, log: i64) -> i64 { ((v * 0xCF1BBCDCB7A56463) >> (64 - lo
 
 // Both finders look at a place in steps, each of which waits for memory: its bytes, their hash, where they were last,
 // and what is there. So they are always a place or two ahead with the first ones.
+//
+// Places are 32-bit numbers, as a frame's part is at most 1 GiB. So the compiler knows that they and sums of them are not
+// negative, and leaves out most checks. An offset that is not known is FAR, which is further back than any place is.
+let FAR: u32 = 0x80000000;
+inline fn known(r: i64) -> u32 { if r > 0 { r as! u32 } else { FAR } }
+inline fn unknown(r: u32) -> i64 { if r == FAR { 0 } else { r as i64 } }
+
+// Whether c is in front of p, by no more than the window: one comparison.
+inline fn near(c: i64, p: i64, window: i64) -> bool { ((p - c - 1) & 0xffffffff) < window }
+// Whether at c are the four or eight bytes v, and it is not too far in front of p.
+inline fn four_at(src: const u8[:], c: i64, p: i64, v: u64, window: i64) -> bool {
+    c <= src.len - 16 && word32(src, c) == v as! u32 && near(c, p, window)
+}
+inline fn eight_at(src: const u8[:], c: i64, p: i64, v: u64, window: i64) -> bool {
+    c <= src.len - 16 && word(src, c) == v && near(c, p, window)
+}
 
 // One table. The longer nothing is found, the more places it leaves out, but of the rest it takes two at a time.
 simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
     // Nothing here looks further than the block.
     let src = whole[..end];
     let limit = src.len - 16;
-    var r1 = f.r1;
-    var r2 = f.r2;
+    var r1 = known(f.r1);
+    var r2 = known(f.r2);
     var n = 0;
     var lit = 0;
     var anchor = from;
     var at = if from == 0 { 1 } else { from };
-    // Whether c, in front of p, has the four bytes v.
-    inline fn found(c: i64, p: i64, v: u64) -> bool { c < p && c <= limit && word32(src, c) == v as! u32 && p - c <= window }
     while at >= 0 && at + 3 <= limit {
-        var step = 2;
-        var next_step = at + 128;
-        // Looked at are a and b, and b2, which is as far behind a as b's own next one is behind b.
-        var a = at;
-        var b = at + 1;
-        var a2 = at + 2;
-        var va = word(src, a);
-        var vb = word(src, b);
+        var step: u32 = 2;
+        // Looked at are a and b, and a2, which is as far behind a as b's own next one is behind b.
+        var a = at as! u32;
+        var b = a + 1;
+        var a2 = a + 2;
+        var next_step = a + 128;
+        var va = word(src, a as i64);
+        var vb = word(src, b as i64);
         var ha = hash7(va, log) & 65535;
         var hb = hash7(vb, log) & 65535;
         var c = table[ha] as i64;
         var of = 0;
-        while a >= 0 && b > a && a2 > b && a2 < limit {
-            let v2 = word(src, a2);
-            table[ha] = a as! u32;
-            let back = a2 - r1;
-            if back >= 0 && back < a2 && word32(src, back) == v2 as! u32 {
-                table[hb] = b as! u32;
-                at = a2;
+        while a2 as i64 < limit {
+            let p2 = a2 as i64;
+            let v2 = word(src, p2);
+            table[ha] = a;
+            let back = p2 - r1;
+            if back >= 0 && back <= p2 && word32(src, back) == v2 as! u32 {
+                table[hb] = b;
+                at = p2;
                 c = back;
                 of = 1;
                 break;
             }
-            if found(c, a, va) {
-                table[hb] = b as! u32;
-                at = a;
+            if four_at(src, c, a as i64, va, window) {
+                table[hb] = b;
+                at = a as i64;
                 of = 2;
                 break;
             }
             c = table[hb] as i64;
-            table[hb] = b as! u32;
+            table[hb] = b;
             let h2 = hash7(v2, log) & 65535;
-            if found(c, b, vb) {
-                if step <= 4 { table[h2] = a2 as! u32; }
-                at = b;
+            if four_at(src, c, b as i64, vb, window) {
+                if step <= 4 { table[h2] = a2; }
+                at = b as i64;
                 of = 2;
                 break;
             }
@@ -172,7 +187,7 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: con
             va = v2;
             ha = h2;
             b = a2 + 1;
-            vb = word(src, b);
+            vb = word(src, p2 + 1);
             hb = hash7(vb, log) & 65535;
             a2 += step;
             if a2 >= next_step { step += 1; next_step += 128; }
@@ -185,8 +200,8 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: con
         // Without literals in front of it, the last offset is not to be had as that.
         if of == 2 || at == anchor {
             r2 = r1;
-            r1 = at - c;
-            of = r1 + 3;
+            r1 = (at - c) as! u32;
+            of = (at - c) + 3;
         }
         note(seqs, lits, src, anchor, at - anchor, ml, of, n, lit);
         at += ml;
@@ -196,7 +211,7 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: con
         if at < 2 { break; }
         table[hash7(word(src, at - 2), log) & 65535] = (at - 2) as! u32;
         // The offset before the last one is common right behind a match.
-        while r2 > 0 && at >= r2 && at <= limit && word32(src, at) == word32(src, at - r2) {
+        while at >= r2 && at <= limit && word32(src, at) == word32(src, at - r2) {
             let len = 4 + same_bytes(src, at - r2 + 4, at + 4);
             let t = r1; r1 = r2; r2 = t;
             table[hash7(word(src, at), log) & 65535] = at as! u32;
@@ -209,8 +224,8 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: con
     lits[lit..lit + rest].move_from(src[anchor..end]);
     f.seqs = n;
     f.lits = lit + rest;
-    f.r1 = r1;
-    f.r2 = r2;
+    f.r1 = unknown(r1);
+    f.r2 = unknown(r2);
 }
 
 // Two tables: a match of eight bytes is worth more than one of five.
@@ -218,62 +233,65 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
     // Nothing here looks further than the block.
     let src = whole[..end];
     let limit = src.len - 16;
-    var r1 = f.r1;
-    var r2 = f.r2;
+    var r1 = known(f.r1);
+    var r2 = known(f.r2);
     var n = 0;
     var lit = 0;
     var anchor = from;
     var at = if from == 0 { 1 } else { from };
     let long_log = log + 1;
     while at >= 0 && at < limit {
-        var step = 1;
-        var next_step = at + 256;
+        var step: u32 = 1;
+        var a = at as! u32;
+        // The place after this one.
+        var b = a + 1;
+        var next_step = a + 256;
         var v = word(src, at);
         var hl = hash8(v, long_log) & 131071;
         var cl = long[hl] as i64;
-        // The place after this one.
-        var b = at + 1;
         var m = 0;
         var len = 0;
         var of = 0;
-        var seen = at;
-        while at >= 0 && b > at && b <= limit {
-            seen = at;
+        while b as i64 <= limit {
+            let p = a as i64;
+            let pb = b as i64;
             let hs = hash5(v, log) & 65535;
             let cs = short[hs] as i64;
-            short[hs] = at as! u32;
-            long[hl] = at as! u32;
-            let back = at + 1 - r1;
-            if back >= 0 && back <= at && word32(src, back) == (v >> 8) as! u32 {
-                at += 1;
+            short[hs] = a;
+            long[hl] = a;
+            let vb = word(src, pb);
+            let back = p + 1 - r1;
+            if back >= 0 && back <= p + 1 && p < limit && word32(src, back) == (v >> 8) as! u32 {
+                at = p + 1;
                 len = 4 + same_bytes(src, back + 4, at + 4);
                 of = 1;
                 break;
             }
-            let vb = word(src, b);
             let hb = hash8(vb, long_log) & 131071;
-            if cl < at && word(src, cl) == v && at - cl <= window {
-                if step < 4 { long[hb] = b as! u32; }
+            if eight_at(src, cl, p, v, window) {
+                if step < 4 { long[hb] = b; }
+                at = p;
                 m = cl;
                 len = 8 + same_bytes(src, cl + 8, at + 8);
                 of = 2;
                 break;
             }
             let cb = long[hb] as i64;
-            if cs < at && word32(src, cs) == v as! u32 && at - cs <= window {
-                if step < 4 { long[hb] = b as! u32; }
+            if four_at(src, cs, p, v, window) {
+                if step < 4 { long[hb] = b; }
+                at = p;
                 m = cs;
                 len = 4 + same_bytes(src, cs + 4, at + 4);
                 of = 2;
                 // There may be a longer one further on.
-                if cb < b && word(src, cb) == vb && b - cb <= window {
-                    let other = 8 + same_bytes(src, cb + 8, b + 8);
-                    if other > len { at = b; m = cb; len = other; }
+                if eight_at(src, cb, pb, vb, window) {
+                    let other = 8 + same_bytes(src, cb + 8, pb + 8);
+                    if other > len { at = pb; m = cb; len = other; }
                 }
                 break;
             }
+            a = b;
             if b >= next_step { step += 1; next_step += 256; }
-            at = b;
             b += step;
             v = vb;
             hl = hb;
@@ -283,21 +301,22 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
         if of == 2 {
             while at > anchor && m > 0 && src[at - 1] == src[m - 1] { at -= 1; m -= 1; len += 1; }
             r2 = r1;
-            r1 = at - m;
-            of = r1 + 3;
+            r1 = (at - m) as! u32;
+            of = (at - m) + 3;
         }
         note(seqs, lits, src, anchor, at - anchor, len, of, n, lit);
-        let inside = seen + 2;
+        // The last place that was looked at from the start of the loop is a.
+        let inside = a as i64 + 2;
         at += len;
         anchor = at;
-        if at > limit || inside < 0 || inside > src.len - 8 { break; }
+        if at > limit || inside > src.len - 8 { break; }
         let vi = word(src, inside);
         short[hash5(vi, log) & 65535] = inside as! u32;
         long[hash8(vi, long_log) & 131071] = inside as! u32;
         if at < 2 { break; }
         long[hash8(word(src, at - 2), long_log) & 131071] = (at - 2) as! u32;
         short[hash5(word(src, at - 1), log) & 65535] = (at - 1) as! u32;
-        while r2 > 0 && at >= r2 && at <= limit && word32(src, at) == word32(src, at - r2) {
+        while at >= r2 && at <= limit && word32(src, at) == word32(src, at - r2) {
             let more = 4 + same_bytes(src, at - r2 + 4, at + 4);
             let t = r1; r1 = r2; r2 = t;
             let w = word(src, at);
@@ -312,8 +331,8 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
     lits[lit..lit + rest].move_from(src[anchor..end]);
     f.seqs = n;
     f.lits = lit + rest;
-    f.r1 = r1;
-    f.r2 = r2;
+    f.r1 = unknown(r1);
+    f.r2 = unknown(r2);
 }
 
 // ------------------------------------------------------------------------------------------------ FSE codes
