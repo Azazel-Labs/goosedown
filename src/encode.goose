@@ -17,21 +17,21 @@ var short_table: u32[65536] = [0; 65536];
 var long_table: u32[131072] = [0; 131072];
 
 // A literal run, a match behind it, and the offset as the format counts it: 1 to 3 are the last ones.
-struct Seq { ll: u32, ml: u32, of: u32 }
+// `codes` is there once all are known: the offset's code, the match length's << 8 and the literal length's << 16.
+struct Seq { ll: u32, ml: u32, of: u32, codes: u32 }
 // Matches are four long at least, so a block has no more than this.
-var seqs: Seq[32768] = [Seq { 0, 0, 0 }; 32768];
-var ll_codes: u8[32768] = [0; 32768];
-var ml_codes: u8[32768] = [0; 32768];
-var of_codes: u8[32768] = [0; 32768];
+var seqs: Seq[32768] = [Seq { 0, 0, 0, 0 }; 32768];
 var literals: u8[131072 + 64] = [0; 131072 + 64];
 var packed: u8[262144] = [0; 262144];
 
 // What a finder leaves: how many sequences, how many literals, and the last two offsets, 0 if not known.
 struct Found { seqs: i64, lits: i64, r1: i64, r2: i64 }
 
-// An FSE code to write with. A state s goes on to states[(s >> n) + find[symbol]] after its lowest n bits are written,
-// and n is (s + bits[symbol]) >> 16.
-struct Coder { states: u16[512], bits: u32[64], find: i32[64], log: i64 }
+// An FSE code to write with. In what there is for a symbol, bits 0 to 31 are what to add to a state s for n, how many of its
+// lowest bits to write, to be in bits 16 to 21. It then goes on to states[(s >> n) + bits 32 to 40]. From bit 48 on it is how
+// many extra bits a length has.
+struct Coder { states: u16[512], symbols: u64[64], log: i64 }
+inline fn symbol(bits: i64, find: i64) -> u64 { (bits & 0xffffffff | (find & 511) << 32) as! u64 }
 var ll_coder: Coder = default<Coder>();
 var ml_coder: Coder = default<Coder>();
 var of_coder: Coder = default<Coder>();
@@ -101,7 +101,7 @@ inline fn note(seqs: Seq[32768]&, lits: u8[:], src: const u8[:], from: i64, ll: 
             while fr < end && to < lit + ll { copy16(lits, to, src, fr); to += 16; fr += 16; }
         }
     } else { lits[lit..lit + ll].move_from(src[from..end]); }
-    seqs[n & 32767] = Seq { ll as! u32, ml as! u32, of as! u32 };
+    seqs[n & 32767] = Seq { ll as! u32, ml as! u32, of as! u32, 0 };
     n += 1;
     lit += ll;
 }
@@ -378,12 +378,10 @@ fn make_coder(c: Coder&, norm: const i64[:], log: i64) {
     for p, s in norm {
         let n = abs(p);
         if n == 1 {
-            c.bits[s & 63] = ((log << 16) - size) as! u32;
-            c.find[s & 63] = (sum - 1) as! i32;
+            c.symbols[s & 63] = symbol((log << 16) - size, sum - 1);
         } else if n > 1 {
             let most = log - ilog2(n - 1);
-            c.bits[s & 63] = ((most << 16) - (n << most)) as! u32;
-            c.find[s & 63] = (sum - n) as! i32;
+            c.symbols[s & 63] = symbol((most << 16) - (n << most), sum - n);
         }
         sum += n;
     }
@@ -393,14 +391,16 @@ fn make_coder(c: Coder&, norm: const i64[:], log: i64) {
 // The state that writing backwards starts in, for the last symbol.
 inline fn start(c: const Coder&, s: i64) -> u64 {
     if c.log == 0 { return 0; }
-    let b = c.bits[s & 63] as i64;
+    let e = c.symbols[s & 63];
+    let b = (e & 0xffffffff) as! i64;
     let n = (b + 32768) >> 16;
-    c.states[((((n << 16) - b) >> n) + c.find[s & 63]) & 511]
+    c.states[((((n << 16) - b) >> n) + ((e >> 32) & 511) as! i64) & 511]
 }
 inline fn step(c: const Coder&, state: u64&, s: i64, w: Put&) {
-    let n = ((state + c.bits[s & 63]) & 0xffffffff) >> 16;
+    let e = c.symbols[s & 63];
+    let n = ((state + e) >> 16) & 63;
     add(w, low(state, n as! i64), n as! i64);
-    state = c.states[((state >> n) as! i64 + c.find[s & 63]) & 511];
+    state = c.states[(((state >> n) + (e >> 32)) & 511) as! i64];
 }
 
 // Writes the shares at out[at..], and gives where that ends.
@@ -455,8 +455,7 @@ fn put_table(c: Coder&, count: const i64[:], total: i64, preset: const i8[:], pr
     if kinds == 1 {
         if preset_cost > 8 * 256 {
             c.states[0] = 0;
-            c.bits[(symbols - 1) & 63] = 0;
-            c.find[(symbols - 1) & 63] = 0;
+            c.symbols[(symbols - 1) & 63] = 0;
             c.log = 0;
             put_bytes(out, at, (symbols - 1) as! u64, 1);
             return 1, at + 1;
@@ -728,8 +727,8 @@ fn put_literals(lits: const u8[:], out: u8[:]) -> i64 {
 
 // ----------------------------------------------------------------------------------------------- sequences
 
-// The codes of the first n of `seqs`, and how often each is.
-simd fn count_codes(seqs: const Seq[32768]&, llc: u8[32768]&, mlc: u8[32768]&, ofc: u8[32768]&, n: i64, lls: i64[36]&, mls: i64[53]&, ofs: i64[32]&) {
+// Finds the codes of the first n of `seqs`, and how often each is.
+simd fn count_codes(seqs: Seq[32768]&, n: i64, lls: i64[64]&, mls: i64[64]&, ofs: i64[64]&) {
     for i in n {
         let k = i & 32767;
         let s = seqs[k];
@@ -737,11 +736,9 @@ simd fn count_codes(seqs: const Seq[32768]&, llc: u8[32768]&, mlc: u8[32768]&, o
         let b = s.ml - 3;
         let m = if b < 128 { ML_CODE[b & 127] as i64 } else { ilog2(b) + 36 };
         let o = ilog2(s.of) & 31;
-        llc[k] = l as! u8;
-        mlc[k] = m as! u8;
-        ofc[k] = o as! u8;
-        if l < 36 { lls[l] += 1; }
-        if m < 53 { mls[m] += 1; }
+        seqs[k].codes = (o | m << 8 | l << 16) as! u32;
+        lls[l & 63] += 1;
+        mls[m & 63] += 1;
         ofs[o] += 1;
     }
 }
@@ -752,43 +749,71 @@ let LL_EXTRA: u8[64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
 let ML_EXTRA: u8[64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
+// Puts how many extra bits each code has in what there is for it.
+fn put_extra(c: Coder&, extra: const u8[64]&) { for &e, i in c.symbols { e = e & 0xffffffffffff | extra[i] as u64 << 48; } }
+
 // The bits of the sequences at out[at..], from the last to the first. Gives where they end.
-simd fn put_bits(seqs: const Seq[32768]&, llc: const u8[32768]&, mlc: const u8[32768]&, ofc: const u8[32768]&, lls: const Coder&, mls: const Coder&, ofs: const Coder&, n: i64, out: u8[:], from: i64) -> i64 {
-    var w = Put { 0, 0, from };
-    var i = n - 1;
-    let last = i & 32767;
-    var l = start(lls, llc[last]);
-    var m = start(mls, mlc[last]);
-    var o = start(ofs, ofc[last]);
-    inline fn extra(k: i64) {
-        let s = seqs[k];
-        let lc = llc[k] as i64;
-        let mc = mlc[k] as i64;
-        let ob = ofc[k] as i64;
-        let lb = LL_EXTRA[lc & 63] as i64;
-        let mb = ML_EXTRA[mc & 63] as i64;
-        // Long lengths and far offsets together may not fit.
-        if lb + mb + ob > 24 { flush(out, w); }
-        add(w, low(s.ll, lb), lb);
-        add(w, low(s.ml - 3, mb), mb);
-        if lb + mb > 24 { flush(out, w); }
-        add(w, low(s.of, ob), ob);
-        flush(out, w);
+simd fn put_bits(seqs: const Seq[32768]&, lls: const Coder&, mls: const Coder&, ofs: const Coder&, n: i64, out: u8[:], from: i64) -> i64 {
+    var acc: u64 = 0;
+    var have: u64 = 0;
+    var at = from;
+    inline fn put(v: u64, n: u64) {
+        acc |= (v & (((1 as u64) << (n & 63)) - 1)) << (have & 63);
+        have += n;
     }
-    extra(last);
+    inline fn flush() {
+        if at >= 0 && at <= out.len - 8 { put64(out, at, acc); }
+        at += (have >> 3) as! i64;
+        acc >>= have & 56;
+        have &= 7;
+    }
+    inline fn go(c: const Coder&, state: u64&, e: u64) {
+        let n = ((state + e) >> 16) & 63;
+        put(state, n);
+        state = c.states[(((state >> n) + (e >> 32)) & 511) as! i64];
+    }
+    // The lengths, and the offset.
+    inline fn extra(s: Seq, el: u64, em: u64) {
+        let lb = el >> 48;
+        let mb = em >> 48;
+        let ob = (s.codes & 31) as u64;
+        // There are up to 7 bits left over and 26 of the states.
+        if lb + mb + ob > 31 {
+            flush();
+            put(s.ll, lb);
+            put(s.ml - 3, mb);
+            flush();
+        } else {
+            put(s.ll, lb);
+            put(s.ml - 3, mb);
+        }
+        put(s.of, ob);
+        flush();
+    }
+    var i = n - 1;
+    let last = seqs[i & 32767];
+    var l = start(lls, (last.codes >> 16) & 63);
+    var m = start(mls, (last.codes >> 8) & 63);
+    var o = start(ofs, last.codes & 63);
+    extra(last, lls.symbols[(last.codes >> 16) & 63], mls.symbols[(last.codes >> 8) & 63]);
     while i > 0 {
         i -= 1;
-        let k = i & 32767;
-        step(ofs, o, ofc[k], w);
-        step(mls, m, mlc[k], w);
-        step(lls, l, llc[k], w);
-        extra(k);
+        let s = seqs[i & 32767];
+        let el = lls.symbols[(s.codes >> 16) & 63];
+        let em = mls.symbols[(s.codes >> 8) & 63];
+        go(ofs, o, ofs.symbols[s.codes & 63]);
+        go(mls, m, em);
+        go(lls, l, el);
+        extra(s, el, em);
     }
-    add(w, low(m, mls.log), mls.log);
-    add(w, low(o, ofs.log), ofs.log);
-    add(w, low(l, lls.log), lls.log);
-    close(out, w);
-    return w.at;
+    put(m, mls.log as! u64);
+    put(o, ofs.log as! u64);
+    put(l, lls.log as! u64);
+    // A one bit, and zeros to the end of the byte.
+    put(1, 1);
+    have += 7;
+    flush();
+    return at;
 }
 
 // The sequences section at out[from..]. Gives where it ends.
@@ -798,16 +823,18 @@ fn put_sequences(n: i64, out: u8[:], from: i64) -> i64 {
     else if n < 0x7F00 { put_bytes(out, at, ((n >> 8) + 128 | (n & 255) << 8) as! u64, 2); at += 2; }
     else { put_bytes(out, at, (255 | (n - 0x7F00) << 8) as! u64, 3); at += 3; }
     if n == 0 { return at; }
-    var lls: i64[36] = [0; 36];
-    var mls: i64[53] = [0; 53];
-    var ofs: i64[32] = [0; 32];
-    count_codes(seqs, ll_codes, ml_codes, of_codes, n, lls, mls, ofs);
+    var lls: i64[64] = [0; 64];
+    var mls: i64[64] = [0; 64];
+    var ofs: i64[64] = [0; 64];
+    count_codes(seqs, n, lls, mls, ofs);
     let modes = at;
-    let a, a_end = put_table(ll_coder, lls, n, LL_NORM, 6, 9, out, at + 1);
-    let b, b_end = put_table(of_coder, ofs, n, OF_NORM, 5, 8, out, a_end);
-    let c, c_end = put_table(ml_coder, mls, n, ML_NORM, 6, 9, out, b_end);
+    let a, a_end = put_table(ll_coder, lls[..36], n, LL_NORM, 6, 9, out, at + 1);
+    let b, b_end = put_table(of_coder, ofs[..32], n, OF_NORM, 5, 8, out, a_end);
+    let c, c_end = put_table(ml_coder, mls[..53], n, ML_NORM, 6, 9, out, b_end);
     put_bytes(out, modes, (a << 6 | b << 4 | c << 2) as! u64, 1);
-    return put_bits(seqs, ll_codes, ml_codes, of_codes, ll_coder, ml_coder, of_coder, n, out, c_end);
+    put_extra(ll_coder, LL_EXTRA);
+    put_extra(ml_coder, ML_EXTRA);
+    return put_bits(seqs, ll_coder, ml_coder, of_coder, n, out, c_end);
 }
 
 // ------------------------------------------------------------------------------------------------ for Rust
