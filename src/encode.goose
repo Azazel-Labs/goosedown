@@ -123,12 +123,9 @@ inline fn unknown(r: u32) -> i64 { if r == FAR { 0 } else { r as i64 } }
 
 // Whether c is in front of p, by no more than the window: one comparison.
 inline fn near(c: i64, p: i64, window: i64) -> bool { ((p - c - 1) & 0xffffffff) < window }
-// Whether at c are the four or eight bytes v, and it is not too far in front of p.
+// Whether at c are the four bytes v, and it is not too far in front of p.
 inline fn four_at(src: const u8[:], c: i64, p: i64, v: u64, window: i64) -> bool {
     c <= src.len - 16 && word32(src, c) == v as! u32 && near(c, p, window)
-}
-inline fn eight_at(src: const u8[:], c: i64, p: i64, v: u64, window: i64) -> bool {
-    c <= src.len - 16 && word(src, c) == v && near(c, p, window)
 }
 
 // One table. The longer nothing is found, the more places it leaves out, but of the rest it takes two at a time.
@@ -259,7 +256,6 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
             let cs = short[hs] as i64;
             short[hs] = a;
             long[hl] = a;
-            let vb = word(src, pb);
             let back = p + 1 - r1;
             if back >= 0 && back <= p + 1 && p < limit && word32(src, back) == (v >> 8) as! u32 {
                 at = p + 1;
@@ -267,8 +263,9 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
                 of = 1;
                 break;
             }
+            let vb = word(src, pb);
             let hb = hash8(vb, long_log) & 131071;
-            if eight_at(src, cl, p, v, window) {
+            if cl < p && word(src, cl) == v && p - cl <= window {
                 if step < 4 { long[hb] = b; }
                 at = p;
                 m = cl;
@@ -277,14 +274,14 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
                 break;
             }
             let cb = long[hb] as i64;
-            if four_at(src, cs, p, v, window) {
+            if cs < p && word32(src, cs) == v as! u32 && p - cs <= window {
                 if step < 4 { long[hb] = b; }
                 at = p;
                 m = cs;
                 len = 4 + same_bytes(src, cs + 4, at + 4);
                 of = 2;
                 // There may be a longer one further on.
-                if eight_at(src, cb, pb, vb, window) {
+                if cb < pb && word(src, cb) == vb && pb - cb <= window {
                     let other = 8 + same_bytes(src, cb + 8, pb + 8);
                     if other > len { at = pb; m = cb; len = other; }
                 }
