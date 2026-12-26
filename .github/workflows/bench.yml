@@ -69,13 +69,15 @@ jobs:
           sudo apt-get install -qy linux-tools-common "linux-tools-$(uname -r)"
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           perf record -q -e cpu-clock -F 4999 -o all.perf ./target/release/examples/bench $ARGS silesia/* > /dev/null
-          perf report -i all.perf --stdio --sort symbol --percent-limit 0.02 | sed 's/ *$//'
-          # Where in them, for the biggest of ours.
-          perf report -i all.perf --stdio --sort symbol --percent-limit 0.3 | sed -nE 's/^.*\] (goosedown.*[^ ]) *$/\1/p' > ours
-          while read -r f; do
+          perf report -i all.perf --stdio --sort symbol | grep '%' > by-function
+          grep -vE '0x0|\[k\]' by-function | head -60
+          # The C library's assembly has no names.
+          awk '/0x0/ { n += $1 } END { print n "%  without a name" }' by-function
+          # Where in them, for the biggest ones that are not the C library making files to read.
+          for f in $(grep -oE '(goosedown::[^ ]+|ZSTD_(decompressSequences|compressBlock_(doubleF|f)ast)[^ ]*|HUF_[^ ]+)' by-function | head -8); do
             echo "=== $f"
-            perf annotate -i all.perf --stdio --no-source -S "$f" 2>&1 | cut -c1-130 | head -900 || true
-          done < ours
+            perf annotate -i all.perf --stdio --no-source -s "$f" 2>&1 | cut -c1-130 | head -900 || true
+          done
 
   web:
     strategy:
