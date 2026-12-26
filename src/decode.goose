@@ -10,6 +10,9 @@ import std;
 import binary;
 import common;
 
+extern pure fn deposit(x: u64, mask: u64) -> u64 = "gosling_deposit";
+extern pure fn fast_deposit() -> bool = "gosling_fast_deposit";
+
 // How far past its end a copy in the fast loops may write or read.
 let WILD = 32;
 
@@ -29,8 +32,22 @@ var huf1: u16[2048] = [0; 2048];
 var huf2: u32[2048] = [0; 2048];
 var huf_known = false;
 
-// What a state of a sequence code means: the value's base << 32 | bits of the next state << 28
-// | base of the next state << 16 | extra bits of the value << 8 | all the bits it takes.
+// What a state of a sequence code means. The three that a sequence is read by are added up, for what is common to them:
+//   bits 0 to 7    how many bits it takes, and 64 more for a length that has extra bits
+//   bits 8 to 36   where the next state counts from, twice that, and a one where its lowest bit from the stream goes: for
+//                  offsets from bit 8 on, match lengths from 17 and literal lengths from 27. So the bits below
+//                  the lowest one in each are as many as there are to read.
+//   bits 37 to 40  how many those are
+//   bits 42 to 46  a length's extra bits
+//   bits 47 to 63  the length, without them. An offset has its code, which is also how many extra bits it has, in 59 to 63.
+let OF_LANE = 8;
+let ML_LANE = 17;
+let LL_LANE = 27;
+let LANES: u64 = 0x8020100;
+// The state of each, from all three in one number.
+inline fn of_state(s: u64) -> i64 { ((s >> 9) & 255) as! i64 }
+inline fn ml_state(s: u64) -> i64 { ((s >> 18) & 511) as! i64 }
+inline fn ll_state(s: u64) -> i64 { ((s >> 28) & 511) as! i64 }
 struct Tables { ll: u64[512], ml: u64[512], of: u64[256] }
 var tables: Tables = default<Tables>();
 var ll_log = -1;
@@ -46,7 +63,7 @@ var next: u16[256] = [0; 256];
 var weights: u8[256] = [0; 256];
 
 struct Frame { header: i64, content: i64, window: i64, checksum: bool, known: bool }
-struct Reader { p: i64, ll: u64, ml: u64, of: u64, r1: u32, r2: u32, r3: u32 }
+struct Reader { p: i64, states: u64, r1: u32, r2: u32, r3: u32 }
 // A sequence that was read, but is still to be done.
 struct Left { ll: i64, ml: i64, off: i64 }
 struct Writer { at: i64, lit: i64, r1: u32, r2: u32, r3: u32 }
@@ -435,12 +452,13 @@ fn huffman_streams(src: const u8[:], at: i64, end: i64, out: u8[:], four: bool) 
 
 // ------------------------------------------------------------------------------------------ sequence tables
 
-fn ll_value(s: i64) -> u64 { let k = s % 36; (LL_BASE[k] as u64) << 32 | (LL_BITS[k] as u64) * 0x101 }
-fn ml_value(s: i64) -> u64 { let k = s % 53; (ML_BASE[k] as u64) << 32 | (ML_BITS[k] as u64) * 0x101 }
-fn of_value(s: i64) -> u64 { let k = s & 31; (1 as u64) << (32 + k) | (k as! u64) * 0x101 }
+fn length(base: u64, bits: u64) -> u64 { base << 47 | bits << 42 | (if bits > 0 { bits + 64 } else { 0 as u64 }) }
+fn ll_value(s: i64) -> u64 { let k = s % 36; length(LL_BASE[k], LL_BITS[k]) }
+fn ml_value(s: i64) -> u64 { let k = s % 53; length(ML_BASE[k], ML_BITS[k]) }
+fn of_value(s: i64) -> u64 { let k = (s & 31) as! u64; k << 59 | k }
 
 // The table one of the three codes is to use, as its two bits of the modes say. Gives the bytes it took.
-fn sequence_table<N, V>(src: const u8[:], mode: i64, table: N&, log: i64&, max_log: i64, symbols: i64, preset: const i8[:], preset_log: i64) -> i64 {
+fn sequence_table<N, V>(src: const u8[:], mode: i64, table: N&, log: i64&, max_log: i64, symbols: i64, preset: const i8[:], preset_log: i64, lane: i64) -> i64 {
     var used = 0;
     var n = 0;
     if mode == 3 { return if log < 0 { E_CORRUPT } else { 0 }; }
@@ -448,7 +466,7 @@ fn sequence_table<N, V>(src: const u8[:], mode: i64, table: N&, log: i64&, max_l
         if src.len < 1 { return E_TRUNCATED; }
         let s = src[0] as i64;
         if s >= symbols { return E_CORRUPT; }
-        table[0] = V(s);
+        table[0] = V(s) + ((1 as u64) << lane);
         log = 0;
         return 1;
     }
@@ -469,7 +487,7 @@ fn sequence_table<N, V>(src: const u8[:], mode: i64, table: N&, log: i64&, max_l
         let x = next[s] as i64;
         next[s] += 1;
         let b = log - ilog2(x);
-        table[i % table.len] = V(s) + ((((x << b) - (1 << log)) as! u64) << 16 | (b as! u64) << 28 | b as! u64);
+        table[i % table.len] = V(s) + (((((x << b) - (1 << log)) << 1 | 1 << b) as! u64) << lane | (b as! u64) << 37) + b as! u64;
     }
     return used;
 }
@@ -514,23 +532,26 @@ fn careful(dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, s: const Lef
 
 // Reads one sequence, wherever it is and however many bits it has. After the last one the states do not step.
 fn read_one(t: const Tables&, src: const u8[:], r: Reader&, s: Left&, last: bool) {
-    let l = t.ll[(r.ll & 511) as! i64];
-    let m = t.ml[(r.ml & 511) as! i64];
-    let o = t.of[(r.of & 255) as! i64];
+    let l = t.ll[ll_state(r.states)];
+    let m = t.ml[ml_state(r.states)];
+    let o = t.of[of_state(r.states)];
     var p = r.p;
     inline fn take(n: u64) -> u64 {
         let v = top(bits(src, p), n);
         p -= n as! i64;
         v
     }
-    let value = (o >> 32) + take((o >> 8) & 63);
-    s.ml = (((m >> 32) + take((m >> 8) & 63)) & 0xffffffff) as! i64;
-    let ll = ((l >> 32) + take((l >> 8) & 63)) & 0xffffffff;
+    let value = ((1 as u64) << (o >> 59)) + take(o >> 59);
+    s.ml = ((m >> 47) + take((m >> 42) & 31)) as! i64;
+    let ll = (l >> 47) + take((l >> 42) & 31);
     s.ll = ll as! i64;
     if !last {
-        r.ll = ((l >> 16) & 0xfff) + take((l >> 28) & 15);
-        r.ml = ((m >> 16) & 0xfff) + take((m >> 28) & 15);
-        r.of = ((o >> 16) & 0xfff) + take((o >> 28) & 15);
+        let sum = l + m + o;
+        var next = sum & (sum - LANES);
+        next += take((l >> 37) & 15) << (LL_LANE + 1);
+        next += take((m >> 37) & 15) << (ML_LANE + 1);
+        next += take((o >> 37) & 15) << (OF_LANE + 1);
+        r.states = next;
     }
     r.p = p;
     if value > 3 {
@@ -548,7 +569,8 @@ fn read_one(t: const Tables&, src: const u8[:], r: Reader&, s: Left&, last: bool
 // Gives how many are left. It also stops at one that it cannot do: in front of it if it has too many bits for one read,
 // or else behind it, with it in `rest`. There is no call in here, not even for those, as then most of what the loop
 // keeps in registers would not be.
-simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
+// `quick` is whether `deposit` is.
+inline fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64, quick: bool) -> i64 {
     var at = w.at;
     var lit = w.lit;
     // How far the copies that write or read too much may go.
@@ -557,37 +579,52 @@ simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:],
     let src_most = src.len - 8;
     if at < 0 || lit < 0 || src_most < 0 { return E_CORRUPT; }
     var p = r.p;
-    var s_ll = r.ll; var s_ml = r.ml; var s_of = r.of;
+    var states = r.states;
     // The last two offsets are together in one, as there are few registers. The very last is in the lower half.
     var r12 = r.r2 as u64 << 32 | r.r1;
     var r3 = r.r3;
     var left = n;
     while left > 1 {
-        let l = t.ll[(s_ll & 511) as! i64];
-        let m = t.ml[(s_ml & 511) as! i64];
-        let o = t.of[(s_of & 255) as! i64];
-        // The count of all bits, which is at most 89 and does not carry into what is next to it.
-        let total = (l + m + o) & 255;
-        if total > 57 { break; }
+        let l = t.ll[ll_state(states)];
+        let m = t.ml[ml_state(states)];
+        let o = t.of[of_state(states)];
+        let sum = l + m + o;
+        var total = sum & 255;
+        var ll_value = l >> 47;
+        var ml_value = m >> 47;
+        let code = o >> 59;
         let e = eight(p);
         if e < 0 || e > src_most { left = E_CORRUPT; break; }
-        // All of them, from the last one on.
-        var x = bits_at(src, e, p) >> ((0 - total) & 63);
+        let y = bits_at(src, e, p);
+        if total > 57 {
+            // There are extra bits for the lengths, or too many bits, or both.
+            let lb = (l >> 42) & 31;
+            let mb = (m >> 42) & 31;
+            total -= (if lb > 0 { 64 as u64 } else { 0 as u64 }) + (if mb > 0 { 64 as u64 } else { 0 as u64 });
+            if total > 57 { break; }
+            let after = y << code;
+            ml_value += top(after, mb);
+            ll_value += top(after << mb, lb);
+        }
+        let ll = ll_value as! i64;
+        let ml = ml_value as! i64;
         p -= total as! i64;
         left -= 1;
-        inline fn take(n: u64) -> u64 {
-            let v = low(x, n);
-            x >>= n & 63;
-            v
+        // The last of the bits are for the next states.
+        var x = y >> ((0 - total) & 63);
+        let less = sum - LANES;
+        if quick { states = (sum & less) + (deposit(x, ~sum & less) << 1); }
+        else {
+            let ob = (o >> 37) & 15;
+            let nb = (m >> 37) & 15;
+            states = (sum & less) + (low(x, ob) << (OF_LANE + 1));
+            x >>= ob;
+            states += low(x, nb) << (ML_LANE + 1);
+            states += low(x >> nb, (l >> 37) & 15) << (LL_LANE + 1);
         }
-        s_of = ((o >> 16) & 0xfff) + take((o >> 28) & 15);
-        s_ml = ((m >> 16) & 0xfff) + take((m >> 28) & 15);
-        s_ll = ((l >> 16) & 0xfff) + take((l >> 28) & 15);
-        let ll_value = ((l >> 32) + take((l >> 8) & 63)) & 0xffffffff;
-        let ll = ll_value as! i64;
-        let ml = (((m >> 32) + take((m >> 8) & 63)) & 0xffffffff) as! i64;
-        let value = (o >> 32) + low(x, (o >> 8) & 63);
-        if value > 3 {
+        // An offset's bits come first, with a one above them. What kind it is does not wait for them.
+        let value = (y >> 1 | (1 as u64) << 63) >> (63 - code);
+        if code > 1 {
             r3 = (r12 >> 32) as! u32;
             r12 = r12 << 32 | (value - 3);
         } else {
@@ -637,10 +674,16 @@ simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:],
         lit = next;
     }
     r.p = p;
-    r.ll = s_ll; r.ml = s_ml; r.of = s_of;
+    r.states = states;
     r.r1 = (r12 & 0xffffffff) as! u32; r.r2 = (r12 >> 32) as! u32; r.r3 = r3;
     w.at = at; w.lit = lit;
     return left;
+}
+simd fn run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
+    read_and_run(t, src, r, dst, lits, lit_end, w, rest, n, false)
+}
+simd fn run_quick(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
+    read_and_run(t, src, r, dst, lits, lit_end, w, rest, n, true)
 }
 
 // --------------------------------------------------------------------------------------------------- blocks
@@ -668,31 +711,32 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
         let modes = src[at] as i64;
         at += 1;
         if modes & 3 != 0 { return E_CORRUPT; }
-        let a = sequence_table(src[at..end], modes >> 6, tables.ll, ll_log, 9, 36, LL_NORM, 6, ll_value);
+        let a = sequence_table(src[at..end], modes >> 6, tables.ll, ll_log, 9, 36, LL_NORM, 6, LL_LANE, ll_value);
         if a < 0 { return a; }
         at += a;
         if at > end { return E_CORRUPT; }
-        let b = sequence_table(src[at..end], (modes >> 4) & 3, tables.of, of_log, 8, 32, OF_NORM, 5, of_value);
+        let b = sequence_table(src[at..end], (modes >> 4) & 3, tables.of, of_log, 8, 32, OF_NORM, 5, OF_LANE, of_value);
         if b < 0 { return b; }
         at += b;
         if at > end { return E_CORRUPT; }
-        let c = sequence_table(src[at..end], (modes >> 2) & 3, tables.ml, ml_log, 9, 53, ML_NORM, 6, ml_value);
+        let c = sequence_table(src[at..end], (modes >> 2) & 3, tables.ml, ml_log, 9, 53, ML_NORM, 6, ML_LANE, ml_value);
         if c < 0 { return c; }
         at += c;
         if at >= end { return E_CORRUPT; }
 
-        var r = Reader { stream_top(src, end), 0, 0, 0, w.r1, w.r2, w.r3 };
+        var r = Reader { stream_top(src, end), 0, w.r1, w.r2, w.r3 };
         if r.p < over(at) + ll_log + of_log + ml_log { return E_CORRUPT; }
         // 26 bits at most.
         let first = bits(src, r.p);
-        r.ll = top(first, ll_log as! u64);
-        r.of = top(first << ll_log, of_log as! u64);
-        r.ml = top(first << (ll_log + of_log), ml_log as! u64);
+        r.states = top(first, ll_log as! u64) << (LL_LANE + 1)
+            | top(first << ll_log, of_log as! u64) << (OF_LANE + 1)
+            | top(first << (ll_log + of_log), ml_log as! u64) << (ML_LANE + 1);
         r.p -= ll_log + of_log + ml_log;
 
         var rest = Left { 0, 0, 0 };
         while n > 0 {
-            n = read_and_run(tables, src, r, dst, lits, lit_end, w, rest, n);
+            n = if fast_deposit() { run_quick(tables, src, r, dst, lits, lit_end, w, rest, n) }
+                else { run(tables, src, r, dst, lits, lit_end, w, rest, n) };
             if n < 0 { return n; }
             if rest.off == 0 {
                 read_one(tables, src, r, rest, n == 1);
