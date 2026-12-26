@@ -112,50 +112,91 @@ inline fn hash5(v: u64, log: i64) -> i64 { ((v * 14923729446438436864) >> (64 - 
 inline fn hash7(v: u64, log: i64) -> i64 { ((v * 14923729446516384512) >> (64 - log)) as! i64 }
 inline fn hash8(v: u64, log: i64) -> i64 { ((v * 0xCF1BBCDCB7A56463) >> (64 - log)) as! i64 }
 
-// One table, one look at each place, and longer and longer steps where nothing is found.
+// Both finders look at a place in steps, each of which waits for memory: its bytes, their hash, where they were last,
+// and what is there. So they are always a place or two ahead with the first ones.
+
+// One table. The longer nothing is found, the more places it leaves out, but of the rest it takes two at a time.
 simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
     // Nothing here looks further than the block.
     let src = whole[..end];
+    let limit = src.len - 16;
     var r1 = f.r1;
     var r2 = f.r2;
     var n = 0;
     var lit = 0;
     var anchor = from;
     var at = if from == 0 { 1 } else { from };
-    while at >= 0 && at <= src.len - 16 {
-        let v = word(src, at);
-        let h = hash7(v, log) & 65535;
-        let c = table[h] as i64;
-        table[h] = at as! u32;
-        let back = at + 1 - r1;
-        var ml = 0;
-        var of = 1;
-        if r1 > 0 && back >= 0 && back <= src.len - 8 && word32(src, back) == (v >> 8) as! u32 {
-            at += 1;
-            ml = 4 + same_bytes(src, back + 4, at + 4);
-        } else if c < at && at - c <= window && word32(src, c) == v as! u32 {
-            var m = c;
-            var start = at;
-            while start > anchor && m > 0 && src[start - 1] == src[m - 1] { start -= 1; m -= 1; }
-            ml = at - start + 4 + same_bytes(src, c + 4, at + 4);
-            at = start;
+    // Whether c, in front of p, has the four bytes v.
+    inline fn found(c: i64, p: i64, v: u64) -> bool { c < p && c <= limit && word32(src, c) == v as! u32 && p - c <= window }
+    while at >= 0 && at + 3 <= limit {
+        var step = 2;
+        var next_step = at + 128;
+        // Looked at are a and b, and b2, which is as far behind a as b's own next one is behind b.
+        var a = at;
+        var b = at + 1;
+        var a2 = at + 2;
+        var va = word(src, a);
+        var vb = word(src, b);
+        var ha = hash7(va, log) & 65535;
+        var hb = hash7(vb, log) & 65535;
+        var c = table[ha] as i64;
+        var of = 0;
+        while a >= 0 && b > a && a2 > b && a2 < limit {
+            let v2 = word(src, a2);
+            table[ha] = a as! u32;
+            let back = a2 - r1;
+            if back >= 0 && back < a2 && word32(src, back) == v2 as! u32 {
+                table[hb] = b as! u32;
+                at = a2;
+                c = back;
+                of = 1;
+                break;
+            }
+            if found(c, a, va) {
+                table[hb] = b as! u32;
+                at = a;
+                of = 2;
+                break;
+            }
+            c = table[hb] as i64;
+            table[hb] = b as! u32;
+            let h2 = hash7(v2, log) & 65535;
+            if found(c, b, vb) {
+                if step <= 4 { table[h2] = a2 as! u32; }
+                at = b;
+                of = 2;
+                break;
+            }
+            c = table[h2] as i64;
+            a = a2;
+            va = v2;
+            ha = h2;
+            b = a2 + 1;
+            vb = word(src, b);
+            hb = hash7(vb, log) & 65535;
+            a2 += step;
+            if a2 >= next_step { step += 1; next_step += 128; }
+        }
+        if of == 0 { break; }
+        let seen = at;
+        let ahead = same_bytes(src, c + 4, at + 4) + 4;
+        while at > anchor && c > 0 && src[at - 1] == src[c - 1] { at -= 1; c -= 1; }
+        let ml = ahead + (seen - at);
+        // Without literals in front of it, the last offset is not to be had as that.
+        if of == 2 || at == anchor {
             r2 = r1;
-            r1 = at - m;
+            r1 = at - c;
             of = r1 + 3;
-        } else {
-            at += 1 + ((at - anchor) >> 7);
-            continue;
         }
         note(seqs, lits, src, anchor, at - anchor, ml, of, n, lit);
-        let inside = at + 2;
         at += ml;
         anchor = at;
-        if at > src.len - 16 || inside < 0 || inside > src.len - 8 { break; }
-        table[hash7(word(src, inside), log) & 65535] = inside as! u32;
+        if at > limit || seen < 0 || seen + 2 > src.len - 8 { break; }
+        table[hash7(word(src, seen + 2), log) & 65535] = (seen + 2) as! u32;
         if at < 2 { break; }
         table[hash7(word(src, at - 2), log) & 65535] = (at - 2) as! u32;
         // The offset before the last one is common right behind a match.
-        while r2 > 0 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
+        while r2 > 0 && at >= r2 && at <= limit && word32(src, at) == word32(src, at - r2) {
             let len = 4 + same_bytes(src, at - r2 + 4, at + 4);
             let t = r1; r1 = r2; r2 = t;
             table[hash7(word(src, at), log) & 65535] = at as! u32;
@@ -176,6 +217,7 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], whole: con
 simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, lits: u8[:], whole: const u8[:], from: i64, end: i64, log: i64, window: i64, f: Found&) {
     // Nothing here looks further than the block.
     let src = whole[..end];
+    let limit = src.len - 16;
     var r1 = f.r1;
     var r2 = f.r2;
     var n = 0;
@@ -183,68 +225,86 @@ simd fn find_double(short: u32[65536]&, long: u32[131072]&, seqs: Seq[32768]&, l
     var anchor = from;
     var at = if from == 0 { 1 } else { from };
     let long_log = log + 1;
-    while at >= 0 && at <= src.len - 16 {
-        let v = word(src, at);
-        let hs = hash5(v, log) & 65535;
-        let hl = hash8(v, long_log) & 131071;
-        let cs = short[hs] as i64;
-        let cl = long[hl] as i64;
-        short[hs] = at as! u32;
-        long[hl] = at as! u32;
-        let back = at + 1 - r1;
-        var ml = 0;
-        var of = 1;
-        if r1 > 0 && back >= 0 && back <= src.len - 8 && word32(src, back) == (v >> 8) as! u32 {
-            at += 1;
-            ml = 4 + same_bytes(src, back + 4, at + 4);
-        } else {
-            var m = cl;
-            var len = 0;
-            if cl < at && at - cl <= window && word(src, cl) == v {
-                len = 8 + same_bytes(src, cl + 8, at + 8);
-            } else if cs < at && at - cs <= window && word32(src, cs) == v as! u32 {
-                // One further on there may be a long one.
-                let v1 = word(src, at + 1);
-                let h1 = hash8(v1, long_log) & 131071;
-                let c1 = long[h1] as i64;
-                long[h1] = (at + 1) as! u32;
-                if c1 < at && at + 1 - c1 <= window && word(src, c1) == v1 {
-                    at += 1;
-                    m = c1;
-                    len = 8 + same_bytes(src, c1 + 8, at + 8);
-                } else {
-                    m = cs;
-                    len = 4 + same_bytes(src, cs + 4, at + 4);
-                }
-            } else {
-                at += 1 + ((at - anchor) >> 8);
-                continue;
+    while at >= 0 && at < limit {
+        var step = 1;
+        var next_step = at + 256;
+        var v = word(src, at);
+        var hl = hash8(v, long_log) & 131071;
+        var cl = long[hl] as i64;
+        // The place after this one.
+        var b = at + 1;
+        var m = 0;
+        var len = 0;
+        var of = 0;
+        var seen = at;
+        while at >= 0 && b > at && b <= limit {
+            seen = at;
+            let hs = hash5(v, log) & 65535;
+            let cs = short[hs] as i64;
+            short[hs] = at as! u32;
+            long[hl] = at as! u32;
+            let back = at + 1 - r1;
+            if back >= 0 && back <= at && word32(src, back) == (v >> 8) as! u32 {
+                at += 1;
+                len = 4 + same_bytes(src, back + 4, at + 4);
+                of = 1;
+                break;
             }
+            let vb = word(src, b);
+            let hb = hash8(vb, long_log) & 131071;
+            if cl < at && word(src, cl) == v && at - cl <= window {
+                if step < 4 { long[hb] = b as! u32; }
+                m = cl;
+                len = 8 + same_bytes(src, cl + 8, at + 8);
+                of = 2;
+                break;
+            }
+            let cb = long[hb] as i64;
+            if cs < at && word32(src, cs) == v as! u32 && at - cs <= window {
+                if step < 4 { long[hb] = b as! u32; }
+                m = cs;
+                len = 4 + same_bytes(src, cs + 4, at + 4);
+                of = 2;
+                // There may be a longer one further on.
+                if cb < b && word(src, cb) == vb && b - cb <= window {
+                    let other = 8 + same_bytes(src, cb + 8, b + 8);
+                    if other > len { at = b; m = cb; len = other; }
+                }
+                break;
+            }
+            if b >= next_step { step += 1; next_step += 256; }
+            at = b;
+            b += step;
+            v = vb;
+            hl = hb;
+            cl = cb;
+        }
+        if of == 0 { break; }
+        if of == 2 {
             while at > anchor && m > 0 && src[at - 1] == src[m - 1] { at -= 1; m -= 1; len += 1; }
-            ml = len;
             r2 = r1;
             r1 = at - m;
             of = r1 + 3;
         }
-        note(seqs, lits, src, anchor, at - anchor, ml, of, n, lit);
-        let inside = at + 2;
-        at += ml;
+        note(seqs, lits, src, anchor, at - anchor, len, of, n, lit);
+        let inside = seen + 2;
+        at += len;
         anchor = at;
-        if at > src.len - 16 || inside < 0 || inside > src.len - 8 { break; }
+        if at > limit || inside < 0 || inside > src.len - 8 { break; }
         let vi = word(src, inside);
         short[hash5(vi, log) & 65535] = inside as! u32;
         long[hash8(vi, long_log) & 131071] = inside as! u32;
         if at < 2 { break; }
         long[hash8(word(src, at - 2), long_log) & 131071] = (at - 2) as! u32;
         short[hash5(word(src, at - 1), log) & 65535] = (at - 1) as! u32;
-        while r2 > 0 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
-            let len = 4 + same_bytes(src, at - r2 + 4, at + 4);
+        while r2 > 0 && at >= r2 && at <= limit && word32(src, at) == word32(src, at - r2) {
+            let more = 4 + same_bytes(src, at - r2 + 4, at + 4);
             let t = r1; r1 = r2; r2 = t;
             let w = word(src, at);
             short[hash5(w, log) & 65535] = at as! u32;
             long[hash8(w, long_log) & 131071] = at as! u32;
-            note(seqs, lits, src, at, 0, len, 1, n, lit);
-            at += len;
+            note(seqs, lits, src, at, 0, more, 1, n, lit);
+            at += more;
             anchor = at;
         }
     }
@@ -419,7 +479,8 @@ fn put_table(c: Coder&, count: const i64[:], total: i64, preset: const i8[:], pr
 // ------------------------------------------------------------------------------------------------- Huffman
 
 // The code of a byte, and how long it is: code << 8 | length.
-var codes: u32[256] = [0; 256];
+// Each byte's code, at the top, and at the bottom how many bits it has.
+var codes: u64[256] = [0; 256];
 
 simd fn count_bytes(src: const u8[:], count: i64[256]&) {
     // Four tables, as the same byte again would have to wait for itself.
@@ -565,31 +626,43 @@ fn put_weights(lengths: const u8[256]&, last: i64, longest: i64, out: u8[:], at:
 }
 
 // One stream of literals at out[at..], from the last to the first. Gives where it ends.
-simd fn put_stream(codes: const u32[256]&, lits: const u8[:], out: u8[:], at: i64) -> i64 {
-    var w = Put { 0, 0, at };
+simd fn put_stream(codes: const u64[256]&, lits: const u8[:], out: u8[:], from: i64) -> i64 {
+    // The newest bits are at the top of acc, n of them. What n and acc have besides is from the counts in `codes`, which
+    // are not worth taking out each time.
+    var acc: u64 = 0;
+    var n: u64 = 0;
+    var at = from;
     var i = lits.len;
+    inline fn put(b: u8) {
+        let e = codes[b];
+        acc = acc >> (e & 63) | e;
+        n += e;
+    }
+    inline fn flush() {
+        n &= 63;
+        if at >= 0 && at <= out.len - 8 { put64(out, at, acc >> ((0 - n) & 63)); }
+        at += (n >> 3) as! i64;
+        n &= 7;
+    }
     while i & 3 != 0 && i > 0 {
         i -= 1;
-        let e = codes[lits[i]];
-        add(w, e >> 8, e & 255);
+        put(lits[i]);
     }
-    flush(out, w);
+    if i < lits.len { flush(); }
     // Four codes of eleven bits, and seven bits that were left, fit.
     while i >= 4 && i <= lits.len {
         let b = lits[i - 4..i];
-        let e3 = codes[b[3]];
-        let e2 = codes[b[2]];
-        let e1 = codes[b[1]];
-        let e0 = codes[b[0]];
-        add(w, e3 >> 8, e3 & 255);
-        add(w, e2 >> 8, e2 & 255);
-        add(w, e1 >> 8, e1 & 255);
-        add(w, e0 >> 8, e0 & 255);
-        flush(out, w);
+        put(b[3]);
+        put(b[2]);
+        put(b[1]);
+        put(b[0]);
+        flush();
         i -= 4;
     }
-    close(out, w);
-    return w.at;
+    // Whole bytes, with a one bit behind the last code.
+    let rest = if n == 0 { 0 as u64 } else { acc >> ((0 - n) & 63) };
+    put_bytes(out, at, rest | (1 as u64) << (n & 63), 1);
+    return at + 1;
 }
 
 // The literals section at out[0..]. Gives its size.
@@ -627,7 +700,7 @@ fn put_literals(lits: const u8[:], out: u8[:]) -> i64 {
         code = (code + many[len % 13]) >> 1;
         len -= 1;
     }
-    for l, s in lengths { if l > 0 { codes[s] = (next[l % 13] << 8 | l) as! u32; next[l % 13] += 1; } else { codes[s] = 0; } }
+    for l, s in lengths { if l > 0 { codes[s] = (next[l % 13] as! u64) << (64 - l) | l; next[l % 13] += 1; } else { codes[s] = 0; } }
 
     let one = n < 256;
     let head = if n < 1024 { 3 } else if n < 16384 { 4 } else { 5 };
@@ -673,6 +746,12 @@ simd fn count_codes(seqs: const Seq[32768]&, llc: u8[32768]&, mlc: u8[32768]&, o
     }
 }
 
+// LL_BITS and ML_BITS, with zeros up to 64.
+let LL_EXTRA: u8[64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+let ML_EXTRA: u8[64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
 // The bits of the sequences at out[at..], from the last to the first. Gives where they end.
 simd fn put_bits(seqs: const Seq[32768]&, llc: const u8[32768]&, mlc: const u8[32768]&, ofc: const u8[32768]&, lls: const Coder&, mls: const Coder&, ofs: const Coder&, n: i64, out: u8[:], from: i64) -> i64 {
     var w = Put { 0, 0, from };
@@ -686,8 +765,8 @@ simd fn put_bits(seqs: const Seq[32768]&, llc: const u8[32768]&, mlc: const u8[3
         let lc = llc[k] as i64;
         let mc = mlc[k] as i64;
         let ob = ofc[k] as i64;
-        let lb = LL_BITS[lc % 36] as i64;
-        let mb = ML_BITS[mc % 53] as i64;
+        let lb = LL_EXTRA[lc & 63] as i64;
+        let mb = ML_EXTRA[mc & 63] as i64;
         // Long lengths and far offsets together may not fit.
         if lb + mb + ob > 24 { flush(out, w); }
         add(w, low(s.ll, lb), lb);
