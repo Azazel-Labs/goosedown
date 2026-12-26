@@ -605,10 +605,9 @@ simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:],
         if from < 0 || from >= mid { left = E_CORRUPT; break; }
         if end <= dst_most && next <= lit_most && next <= lit_end && mid <= end && at <= mid && lit <= next && at >= 0 && lit >= 0 {
             copy16(dst, at, lits, lit);
-            copy16(dst, at + 16, lits, lit + 16);
-            if ll > 32 {
-                var to = at + 32;
-                var fr = lit + 32;
+            if ll > 16 {
+                var to = at + 16;
+                var fr = lit + 16;
                 while to < mid && fr < next { copy16(dst, to, lits, fr); to += 16; fr += 16; }
             }
             if off >= 16 {
