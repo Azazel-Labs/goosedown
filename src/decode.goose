@@ -46,7 +46,9 @@ var next: u16[256] = [0; 256];
 var weights: u8[256] = [0; 256];
 
 struct Frame { header: i64, content: i64, window: i64, checksum: bool, known: bool }
-struct Reader { p: i64, ll: u64, ml: u64, of: u64, r1: u32, r2: u32, r3: u32 }
+struct Reader { p: i64, ll: u64, ml: u64, of: u64, r1: u32, r2: u32, r3: u32, stepped: i64 }
+// A sequence that was read, but is still to be done.
+struct Left { ll: i64, ml: i64, off: i64 }
 struct Writer { at: i64, lit: i64, r1: u32, r2: u32, r3: u32 }
 
 // ----------------------------------------------------------------------------------------------------- bits
@@ -507,8 +509,15 @@ const REPEAT: u64[8] = [0, 0x0101010101010101, 0x0001000100010001, 0x00010000010
 const STRIDE: i64[8] = [8, 8, 8, 9, 8, 10, 12, 14];
 
 // Does one sequence that is too near an end for the copies that go too far.
-fn careful(dst: u8[:], at: i64, lits: const u8[:], lit: i64, lit_end: i64, ll: i64, ml: i64, from: i64) -> i64 {
+fn careful(dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, s: const Left&) -> i64 {
+    let at = w.at;
+    let lit = w.lit;
+    let ll = s.ll;
+    let ml = s.ml;
     let mid = at + ll;
+    let from = mid - s.off;
+    w.at = mid + ml;
+    w.lit = lit + ll;
     if mid + ml > dst.len { return E_SMALL; }
     if lit + ll > lit_end { return E_CORRUPT; }
     dst[at..mid].move_from(lits[lit..lit + ll]);
@@ -519,8 +528,10 @@ fn careful(dst: u8[:], at: i64, lits: const u8[:], lit: i64, lit_end: i64, ll: i
     return 0;
 }
 
-// Reads n sequences, and does each. dst is one frame's output, in which w.at is where to go on.
-simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, n: i64) -> i64 {
+// Reads n sequences, and does each. dst is one frame's output, in which w.at is where to go on. Gives how many are
+// left: it stops after reading one that it cannot do, which is then in `rest`. There is no call in here, not even for
+// that one, as then most of what the loop keeps in registers would not be.
+simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
     var at = w.at;
     var lit = w.lit;
     // How far the copies that write or read too much may go.
@@ -531,7 +542,9 @@ simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:],
     var s_ll = r.ll; var s_ml = r.ml; var s_of = r.of;
     var r1 = r.r1; var r2 = r.r2; var r3 = r.r3;
     var stepped = 0;
-    for _ in n {
+    var left = n;
+    while left > 0 {
+        left -= 1;
         let l = t.ll[(s_ll & 511) as! i64];
         let m = t.ml[(s_ml & 511) as! i64];
         let o = t.of[(s_of & 255) as! i64];
@@ -597,17 +610,18 @@ simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:],
                 while to < end && fr >= 0 && fr <= to { copy8(dst, to, dst, fr); to += 8; fr += 8; }
             }
         } else {
-            let err = careful(dst, at, lits, lit, lit_end, ll, ml, from);
-            if err < 0 { return err; }
+            rest.ll = ll; rest.ml = ml; rest.off = off;
+            break;
         }
         at = end;
         lit = next;
     }
-    // After the last one the states do not step.
-    r.p = p + stepped;
+    r.p = p;
+    r.ll = s_ll; r.ml = s_ml; r.of = s_of;
+    r.stepped = stepped;
     r.r1 = r1; r.r2 = r2; r.r3 = r3;
     w.at = at; w.lit = lit;
-    return 0;
+    return left;
 }
 
 // --------------------------------------------------------------------------------------------------- blocks
@@ -648,7 +662,7 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
         at += c;
         if at >= end { return E_CORRUPT; }
 
-        var r = Reader { stream_top(src, end), 0, 0, 0, w.r1, w.r2, w.r3 };
+        var r = Reader { stream_top(src, end), 0, 0, 0, w.r1, w.r2, w.r3, 0 };
         if r.p < over(at) + ll_log + of_log + ml_log { return E_CORRUPT; }
         // 26 bits at most.
         let first = bits(src, r.p);
@@ -657,8 +671,18 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
         r.ml = top(first << (ll_log + of_log), ml_log as! u64);
         r.p -= ll_log + of_log + ml_log;
 
-        let err = read_and_run(tables, src, r, dst, lits, lit_end, w, n);
-        if err < 0 { return err; }
+        var rest = Left { 0, 0, 0 };
+        while n > 0 {
+            n = read_and_run(tables, src, r, dst, lits, lit_end, w, rest, n);
+            if n < 0 { return n; }
+            if rest.off > 0 {
+                let err = careful(dst, lits, lit_end, w, rest);
+                if err < 0 { return err; }
+                rest.off = 0;
+            }
+        }
+        // After the last one the states do not step.
+        r.p += r.stepped;
         if r.p != over(at) { return E_CORRUPT; }
         w.r1 = r.r1; w.r2 = r.r2; w.r3 = r.r3;
     }
