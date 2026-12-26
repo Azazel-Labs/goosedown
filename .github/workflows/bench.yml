@@ -1,0 +1,30 @@
+name: Bench
+
+# Times goosedown against the C zstd and ruzstd over the Silesia corpus. The table is on the run's summary page.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --example bench
+      - name: The corpus
+        run: |
+          curl -sSfL --retry 3 -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+          mkdir silesia
+          unzip -q silesia.zip -d silesia || 7z x -osilesia silesia.zip
+      - run: ./target/release/examples/bench silesia/* | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,18 @@
+[package]
+name = "goosedown"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Azazel-Labs/goosedown"
+description = "Zstandard in Goose, for Rust, with no C in it"
+publish = false
+
+[dependencies]
+gosling = { git = "https://github.com/Azazel-Labs/gosling" }
+
+[dev-dependencies]
+ruzstd = "0.9.1"
+zstd = "0.14"
+
+[profile.release]
+debug = 1
