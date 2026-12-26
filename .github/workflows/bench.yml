@@ -4,6 +4,13 @@ name: Bench
 
 on:
   workflow_dispatch:
+    inputs:
+      args:
+        description: "Arguments for examples/bench.rs, such as --read"
+        default: ""
+      others:
+        description: "Commits or branches to time too, on the same machine"
+        default: ""
 
 permissions:
   contents: read
@@ -18,13 +25,36 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      ARGS: ${{ inputs.args }}
+      OTHERS: ${{ inputs.others }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --example bench
+      - name: Build
+        run: |
+          mkdir bin
+          here=$(git rev-parse HEAD)
+          for v in $OTHERS; do
+            git checkout -q "origin/$v" 2>/dev/null || git checkout -q "$v"
+            cargo build --release --example bench
+            cp target/release/examples/bench* bin/ 2>/dev/null || true
+            mkdir -p "bin/$v" && mv bin/bench* "bin/$v/"
+          done
+          git checkout -q "$here"
+          cargo build --release --example bench
       - name: The corpus
         run: |
           curl -sSfL --retry 3 -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
           mkdir silesia
           unzip -q silesia.zip -d silesia || 7z x -osilesia silesia.zip
-      - run: ./target/release/examples/bench silesia/* | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Time
+        run: |
+          for v in $OTHERS; do
+            echo "## $v" | tee -a "$GITHUB_STEP_SUMMARY"
+            "./bin/$v/bench" $ARGS silesia/* | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "## $GITHUB_REF_NAME" | tee -a "$GITHUB_STEP_SUMMARY"
+          ./target/release/examples/bench $ARGS silesia/* | tee -a "$GITHUB_STEP_SUMMARY"

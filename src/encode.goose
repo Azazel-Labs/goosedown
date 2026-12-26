@@ -109,7 +109,7 @@ inline fn note(seqs: Seq[32768]&, lits: u8[:], src: const u8[:], from: i64, ll: 
 
 inline fn hash4(v: u64, log: i64) -> i64 { ((((v & 0xffffffff) * 2654435761) & 0xffffffff) >> (32 - log)) as! i64 }
 inline fn hash5(v: u64, log: i64) -> i64 { (((v << 24) * 889523592379) >> (64 - log)) as! i64 }
-inline fn hash6(v: u64, log: i64) -> i64 { (((v << 16) * 227718039650203) >> (64 - log)) as! i64 }
+inline fn hash7(v: u64, log: i64) -> i64 { (((v << 8) * 58295818150454627) >> (64 - log)) as! i64 }
 inline fn hash8(v: u64, log: i64) -> i64 { ((v * 0xCF1BBCDCB7A56463) >> (64 - log)) as! i64 }
 
 // One table, one look at each place, and longer and longer steps where nothing is found.
@@ -123,7 +123,7 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], src: const
     while at <= end - 16 {
         if at < 0 || at > src.len - 16 { break; }
         let v = word(src, at);
-        let h = hash6(v, log) & 65535;
+        let h = hash7(v, log) & 65535;
         let c = table[h] as i64;
         table[h] = at as! u32;
         let back = at + 1 - r1;
@@ -150,14 +150,14 @@ simd fn find_fast(table: u32[65536]&, seqs: Seq[32768]&, lits: u8[:], src: const
         at += ml;
         anchor = at;
         if at > end - 16 || inside < 0 || inside > src.len - 8 { break; }
-        table[hash6(word(src, inside), log) & 65535] = inside as! u32;
+        table[hash7(word(src, inside), log) & 65535] = inside as! u32;
         if at < 2 || at > src.len - 16 { break; }
-        table[hash6(word(src, at - 2), log) & 65535] = (at - 2) as! u32;
+        table[hash7(word(src, at - 2), log) & 65535] = (at - 2) as! u32;
         // The offset before the last one is common right behind a match.
         while r2 > 0 && at <= end - 16 && at >= r2 && at <= src.len - 16 && word32(src, at) == word32(src, at - r2) {
             let len = 4 + same_bytes(src, at - r2 + 4, at + 4, end);
             let t = r1; r1 = r2; r2 = t;
-            table[hash6(word(src, at), log) & 65535] = at as! u32;
+            table[hash7(word(src, at), log) & 65535] = at as! u32;
             note(seqs, lits, src, at, 0, len, 1, n, lit);
             at += len;
             anchor = at;

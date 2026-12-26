@@ -31,18 +31,13 @@ var huf_known = false;
 
 // What a state of a sequence code means: the value's base << 32 | bits of the next state << 28
 // | base of the next state << 16 | extra bits of the value << 8 | all the bits it takes.
-var ll_table: u64[512] = [0; 512];
-var ml_table: u64[512] = [0; 512];
-var of_table: u64[256] = [0; 256];
+struct Tables { ll: u64[512], ml: u64[512], of: u64[256] }
+var tables: Tables = default<Tables>();
 var ll_log = -1;
 var ml_log = -1;
 var of_log = -1;
 
 var literals: u8[131072 + 64] = [0; 131072 + 64];
-
-struct Seq { ll: u32, ml: u32, of: u32 }
-let BATCH = 256;
-var seqs: Seq[256] = [Seq { 0, 0, 0 }; 256];
 
 var norm: i32[256] = [0; 256];
 var spread: u8[512] = [0; 512];
@@ -56,12 +51,13 @@ struct Writer { at: i64, lit: i64, r1: u32, r2: u32, r3: u32 }
 
 // ----------------------------------------------------------------------------------------------------- bits
 
-// The byte that the eight below p start at.
-inline fn eight(p: i64) -> i64 { ((p + 7) >> 3) - 8 }
-// The 57 or more bits below p, from the top down, given eight(p). The rest is zeros.
-inline fn bits_at(src: const u8[:], at: i64, p: i64) -> u64 { word(src, at) << ((0 - p) & 7) }
+// A place in a stream that is read backwards is the number of the bit to read next.
+// Where the eight bytes start that end with the one that p is in.
+inline fn eight(p: i64) -> i64 { (p >> 3) - 7 }
+// Bit p at the top, and 56 or more below it, given eight(p). The rest is zeros.
+inline fn bits_at(src: const u8[:], at: i64, p: i64) -> u64 { word(src, at) << (~p & 7) }
 // The same where it is not known to be inside src: zeros if it is not.
-inline fn below(src: const u8[:], p: i64) -> u64 {
+inline fn bits(src: const u8[:], p: i64) -> u64 {
     let at = eight(p);
     if at < 0 || at > src.len - 8 { return 0; }
     bits_at(src, at, p)
@@ -72,11 +68,14 @@ inline fn low(w: u64, n: u64) -> u64 { w & (((1 as u64) << (n & 63)) - 1) }
 inline fn top(w: u64, n: u64) -> u64 { (w >> 1) >> (~n & 63) }
 
 // Where a stream that ends at `end` starts to be read, below its marker bit. -1 if it has none.
+// It is over once it is at the bit before its first one, `over`.
 fn stream_top(src: const u8[:], end: i64) -> i64 {
     let last = src[end - 1];
     if last == 0 { return -1; }
-    end * 8 - 8 + ilog2(last)
+    end * 8 - 9 + ilog2(last)
 }
+
+inline fn over(start: i64) -> i64 { start * 8 - 1 }
 
 // ------------------------------------------------------------------------------------------ probabilities
 
@@ -237,24 +236,24 @@ fn read_huffman(whole: const u8[:], from: i64, to: i64) -> i64 {
     if used >= head { return E_CORRUPT; }
     spread_symbols(log, symbols);
     // symbol, bits, base of the next state
-    var bits: u8[64] = [0; 64];
+    var width: u8[64] = [0; 64];
     var base: u8[64] = [0; 64];
     for i in 1 << log {
         let s = spread[i & 511];
         let x = next[s] as i64;
         next[s] += 1;
         let b = log - ilog2(x);
-        bits[i & 63] = b as! u8;
+        width[i & 63] = b as! u8;
         base[i & 63] = ((x << b) - (1 << log)) as! u8;
     }
     // Two states in turn, from the end of the description to the end of the probabilities.
-    let floor = (from + 1 + used) * 8;
+    let floor = (from + 1 + used) * 8 - 1;
     var p = stream_top(whole, from + 1 + head);
     if p < 0 { return E_CORRUPT; }
     // Bits below the start read as zeros.
     inline fn take(n: i64) -> i64 {
         p -= n;
-        let v = top(below(whole, p + n), n as! u64) as! i64;
+        let v = top(bits(whole, p + n), n as! u64) as! i64;
         if p >= floor { return v; }
         let under = min(floor - p, 63);
         (v >> under) << under
@@ -267,12 +266,12 @@ fn read_huffman(whole: const u8[:], from: i64, to: i64) -> i64 {
         if n > 253 { return E_CORRUPT; }
         weights[n & 255] = spread[a & 63];
         n++;
-        a = base[a & 63] + take(bits[a & 63]);
+        a = base[a & 63] + take(width[a & 63]);
         if p < floor { weights[n & 255] = spread[b & 63]; n++; break; }
         if n > 253 { return E_CORRUPT; }
         weights[n & 255] = spread[b & 63];
         n++;
-        b = base[b & 63] + take(bits[b & 63]);
+        b = base[b & 63] + take(width[b & 63]);
         if p < floor { weights[n & 255] = spread[a & 63]; n++; break; }
     }
     let err = huffman_table(n);
@@ -313,7 +312,7 @@ simd fn huffman_one(huf1: const u16[2048]&, src: const u8[:], out: u8[:], from: 
         o += 5;
     }
     while o < out.len {
-        let e = huf1[eleven(below(src, p))];
+        let e = huf1[eleven(bits(src, p))];
         out[o] = (e >> 8) as! u8;
         p -= e & 63;
         o += 1;
@@ -403,7 +402,7 @@ fn huffman_streams(src: const u8[:], at: i64, end: i64, out: u8[:], four: bool) 
         if end - at < 1 { return E_CORRUPT; }
         let p = stream_top(src, end);
         if p < 0 { return E_CORRUPT; }
-        return if huffman_one(huf1, src, out, p) == at * 8 { 0 } else { E_CORRUPT };
+        return if huffman_one(huf1, src, out, p) == over(at) { 0 } else { E_CORRUPT };
     }
     if end - at < 10 || out.len < 6 { return E_CORRUPT; }
     let seg = (out.len + 3) >> 2;
@@ -425,10 +424,10 @@ fn huffman_streams(src: const u8[:], at: i64, end: i64, out: u8[:], four: bool) 
         if n < 0 { return E_CORRUPT; }
         o = Four { n, n, n, n };
     }
-    let ok = huffman_one(huf1, src, out[o.a..seg], p.a) == sa * 8
-        && huffman_one(huf1, src, out[seg + o.b..seg * 2], p.b) == sb * 8
-        && huffman_one(huf1, src, out[seg * 2 + o.c..seg * 3], p.c) == sc * 8
-        && huffman_one(huf1, src, out[seg * 3 + o.d..], p.d) == sd * 8;
+    let ok = huffman_one(huf1, src, out[o.a..seg], p.a) == over(sa)
+        && huffman_one(huf1, src, out[seg + o.b..seg * 2], p.b) == over(sb)
+        && huffman_one(huf1, src, out[seg * 2 + o.c..seg * 3], p.c) == over(sc)
+        && huffman_one(huf1, src, out[seg * 3 + o.d..], p.d) == over(sd);
     return if ok { 0 } else { E_CORRUPT };
 }
 
@@ -501,85 +500,71 @@ inline fn offset(value: u64, ll: u64, r1: u32&, r2: u32&, r3: u32&) -> u32 {
     return off;
 }
 
-// Reads n sequences into `seqs`, and steps the states after each. False if the input ran out.
-simd fn read_sequences(ll_table: const u64[512]&, ml_table: const u64[512]&, of_table: const u64[256]&, seqs: Seq[256]&, src: const u8[:], r: Reader&, n: i64) -> bool {
-    var p = r.p;
-    var ll = r.ll; var ml = r.ml; var of = r.of;
-    var r1 = r.r1; var r2 = r.r2; var r3 = r.r3;
-    var good = true;
-    for i in n {
-        let l = ll_table[(ll & 511) as! i64];
-        let m = ml_table[(ml & 511) as! i64];
-        let o = of_table[(of & 255) as! i64];
-        // The two counts, which are at most 89 and 63, cannot carry into what is next to them.
-        let counts = l + m + o;
-        let extra = (counts >> 8) & 255;
-        let total = counts & 255;
-        let at = eight(p);
-        if at < 0 || at > src.len - 8 { good = false; break; }
-        let w = bits_at(src, at, p);
-        p -= total as! i64;
-        // The states' bits are the last ones, with the offset's lowest.
-        var last = w >> ((0 - total) & 63);
-        var w_ml = w << ((o >> 8) & 63);
-        if total > 57 {
-            last = below(src, p + (total - extra) as! i64) >> ((extra - total) & 63);
-            w_ml = below(src, p + (total - ((o >> 8) & 63)) as! i64);
-        }
-        let of_value = (o >> 32) + top(w, o >> 8);
-        let ml_value = (m >> 32) + top(w_ml, m >> 8);
-        let ll_value = (l >> 32) + top(w_ml << ((m >> 8) & 63), l >> 8);
-        let of_bits = (o >> 28) & 15;
-        let ml_bits = (m >> 28) & 15;
-        let ll_bits = (l >> 28) & 15;
-        of = ((o >> 16) & 0xfff) + low(last, of_bits);
-        ml = ((m >> 16) & 0xfff) + low(last >> of_bits, ml_bits);
-        ll = ((l >> 16) & 0xfff) + low(last >> (of_bits + ml_bits), ll_bits);
-        let off = offset(of_value, ll_value, r1, r2, r3);
-        seqs[i & 255] = Seq { ll_value as! u32, ml_value as! u32, off };
-    }
-    r.p = p;
-    r.ll = ll; r.ml = ml; r.of = of;
-    r.r1 = r1; r.r2 = r2; r.r3 = r3;
-    return good;
-}
-
-// The last sequence of a block, after which the states do not step.
-fn read_last(src: const u8[:], r: Reader&, at: i64) {
-    let l = ll_table[(r.ll & 511) as! i64];
-    let m = ml_table[(r.ml & 511) as! i64];
-    let o = of_table[(r.of & 255) as! i64];
-    fn bits(src: const u8[:], r: Reader&, n: u64) -> u64 {
-        let v = top(below(src, r.p), n);
-        r.p -= (n & 63) as! i64;
-        return v;
-    }
-    let of = (o >> 32) + bits(src, r, o >> 8);
-    let ml = (m >> 32) + bits(src, r, m >> 8);
-    let ll = (l >> 32) + bits(src, r, l >> 8);
-    let off = offset(of, ll, r.r1, r.r2, r.r3);
-    seqs[at & 255] = Seq { ll as! u32, ml as! u32, off };
-}
-
 // What to multiply the first bytes of a run of 1 to 7 by, for eight bytes of the run.
 const REPEAT: u64[8] = [0, 0x0101010101010101, 0x0001000100010001, 0x0001000001000001, 0x0000000100000001,
     0x0000010000000001, 0x0001000000000001, 0x0100000000000001];
 // The least multiple of each that is eight or more.
 const STRIDE: i64[8] = [8, 8, 8, 9, 8, 10, 12, 14];
 
-// Does the first n of `seqs`. dst is one frame's output, in which w.at is where to go on.
-simd fn run_sequences(seqs: const Seq[256]&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, n: i64) -> i64 {
+// Does one sequence that is too near an end for the copies that go too far.
+fn careful(dst: u8[:], at: i64, lits: const u8[:], lit: i64, lit_end: i64, ll: i64, ml: i64, from: i64) -> i64 {
+    let mid = at + ll;
+    if mid + ml > dst.len { return E_SMALL; }
+    if lit + ll > lit_end { return E_CORRUPT; }
+    dst[at..mid].move_from(lits[lit..lit + ll]);
+    if from + ml <= mid { dst[mid..mid + ml].move_from(dst[from..from + ml]); return 0; }
+    let to = dst[mid..mid + ml];
+    let fr = dst[from..from + ml];
+    for k in ml { to[k] = fr[k]; }
+    return 0;
+}
+
+// Reads n sequences, and does each. dst is one frame's output, in which w.at is where to go on.
+simd fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, n: i64) -> i64 {
     var at = w.at;
     var lit = w.lit;
     // How far the copies that write or read too much may go.
     let dst_most = dst.len - WILD;
     let lit_most = lits.len - WILD;
     if at < 0 || lit < 0 { return E_CORRUPT; }
-    for i in n {
-        let s = seqs[i & 255];
-        let ll = s.ll as i64;
-        let ml = s.ml as i64;
-        let off = s.of as i64;
+    var p = r.p;
+    var s_ll = r.ll; var s_ml = r.ml; var s_of = r.of;
+    var r1 = r.r1; var r2 = r.r2; var r3 = r.r3;
+    var stepped = 0;
+    for _ in n {
+        let l = t.ll[(s_ll & 511) as! i64];
+        let m = t.ml[(s_ml & 511) as! i64];
+        let o = t.of[(s_of & 255) as! i64];
+        // The two counts, which are at most 89 and 63, cannot carry into what is next to them.
+        let counts = l + m + o;
+        let extra = (counts >> 8) & 255;
+        let total = counts & 255;
+        let e = eight(p);
+        if e < 0 || e > src.len - 8 { return E_CORRUPT; }
+        let v = bits_at(src, e, p);
+        p -= total as! i64;
+        // The states' bits are the last ones, with the offset's lowest.
+        var last = v >> ((0 - total) & 63);
+        var v_ml = v << ((o >> 8) & 63);
+        if total > 57 {
+            last = bits(src, p + (total - extra) as! i64) >> ((extra - total) & 63);
+            v_ml = bits(src, p + (total - ((o >> 8) & 63)) as! i64);
+        }
+        stepped = (total - extra) as! i64;
+        let of_value = (o >> 32) + top(v, o >> 8);
+        let ml = (((m >> 32) + top(v_ml, m >> 8)) & 0xffffffff) as! i64;
+        let ll_value = (l >> 32) + top(v_ml << ((m >> 8) & 63), l >> 8);
+        let ll = (ll_value & 0xffffffff) as! i64;
+        let of_bits = (o >> 28) & 15;
+        let ml_bits = (m >> 28) & 15;
+        let ll_bits = (l >> 28) & 15;
+        s_of = ((o >> 16) & 0xfff) + low(last, of_bits);
+        last >>= of_bits;
+        s_ml = ((m >> 16) & 0xfff) + low(last, ml_bits);
+        last >>= ml_bits;
+        s_ll = ((l >> 16) & 0xfff) + low(last, ll_bits);
+        let off = offset(of_value, ll_value, r1, r2, r3) as i64;
+
         let mid = at + ll;
         let end = mid + ml;
         let next = lit + ll;
@@ -612,14 +597,15 @@ simd fn run_sequences(seqs: const Seq[256]&, dst: u8[:], lits: const u8[:], lit_
                 while to < end && fr >= 0 && fr <= to { copy8(dst, to, dst, fr); to += 8; fr += 8; }
             }
         } else {
-            if end > dst.len { return E_SMALL; }
-            if next > lit_end { return E_CORRUPT; }
-            for k in ll { dst[at + k] = lits[lit + k]; }
-            for k in ml { dst[mid + k] = dst[from + k]; }
+            let err = careful(dst, at, lits, lit, lit_end, ll, ml, from);
+            if err < 0 { return err; }
         }
         at = end;
         lit = next;
     }
+    // After the last one the states do not step.
+    r.p = p + stepped;
+    r.r1 = r1; r.r2 = r2; r.r3 = r3;
     w.at = at; w.lit = lit;
     return 0;
 }
@@ -649,40 +635,31 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
         let modes = src[at] as i64;
         at += 1;
         if modes & 3 != 0 { return E_CORRUPT; }
-        let a = sequence_table(src[at..end], modes >> 6, ll_table, ll_log, 9, 36, LL_NORM, 6, ll_value);
+        let a = sequence_table(src[at..end], modes >> 6, tables.ll, ll_log, 9, 36, LL_NORM, 6, ll_value);
         if a < 0 { return a; }
         at += a;
         if at > end { return E_CORRUPT; }
-        let b = sequence_table(src[at..end], (modes >> 4) & 3, of_table, of_log, 8, 32, OF_NORM, 5, of_value);
+        let b = sequence_table(src[at..end], (modes >> 4) & 3, tables.of, of_log, 8, 32, OF_NORM, 5, of_value);
         if b < 0 { return b; }
         at += b;
         if at > end { return E_CORRUPT; }
-        let c = sequence_table(src[at..end], (modes >> 2) & 3, ml_table, ml_log, 9, 53, ML_NORM, 6, ml_value);
+        let c = sequence_table(src[at..end], (modes >> 2) & 3, tables.ml, ml_log, 9, 53, ML_NORM, 6, ml_value);
         if c < 0 { return c; }
         at += c;
         if at >= end { return E_CORRUPT; }
 
         var r = Reader { stream_top(src, end), 0, 0, 0, w.r1, w.r2, w.r3 };
-        if r.p < at * 8 + ll_log + of_log + ml_log { return E_CORRUPT; }
+        if r.p < over(at) + ll_log + of_log + ml_log { return E_CORRUPT; }
         // 26 bits at most.
-        let first = below(src, r.p);
+        let first = bits(src, r.p);
         r.ll = top(first, ll_log as! u64);
         r.of = top(first << ll_log, of_log as! u64);
         r.ml = top(first << (ll_log + of_log), ml_log as! u64);
         r.p -= ll_log + of_log + ml_log;
 
-        var left = n;
-        while left > 0 {
-            let batch = min(left, BATCH);
-            let final = batch == left;
-            if !read_sequences(ll_table, ml_table, of_table, seqs, src, r, if final { batch - 1 } else { batch }) { return E_CORRUPT; }
-            if final { read_last(src, r, batch - 1); }
-            if r.p < at * 8 { return E_CORRUPT; }
-            let err = run_sequences(seqs, dst, lits, lit_end, w, batch);
-            if err < 0 { return err; }
-            left -= batch;
-        }
-        if r.p != at * 8 { return E_CORRUPT; }
+        let err = read_and_run(tables, src, r, dst, lits, lit_end, w, n);
+        if err < 0 { return err; }
+        if r.p != over(at) { return E_CORRUPT; }
         w.r1 = r.r1; w.r2 = r.r2; w.r3 = r.r3;
     }
     let rest = lit_end - w.lit;
