@@ -568,21 +568,21 @@ fn read_one(t: const Tables&, src: const u8[:], r: Reader&, s: Left&, last: bool
 // Reads sequences, and does each, until one of n is left. dst is one frame's output, in which w.at is where to go on.
 // Gives how many are left. It also stops at one that it cannot do: in front of it if it has too many bits for one read,
 // or else behind it, with it in `rest`. There is no call in here, not even for those, as then most of what the loop
-// keeps in registers would not be.
+// keeps in registers would not be. dst is at most 4 GiB, so that places in it are 32-bit numbers. Then the compiler knows
+// that sums of them and of lengths are not less than either, and does not check. lits has WILD bytes more than there are
+// literals, or fewer, so their end needs no check of its own.
 // `quick` is whether `deposit` is.
-inline fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64, quick: bool) -> i64 {
-    var at = w.at;
-    var lit = w.lit;
+inline fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], w: Writer&, rest: Left&, n: i64, quick: bool) -> i64 {
+    var at32 = w.at as! u32;
+    var lit32 = w.lit as! u32;
     // How far the copies that write or read too much may go.
     let dst_most = dst.len - WILD;
     let lit_most = lits.len - WILD;
     let src_most = src.len - 8;
-    if at < 0 || lit < 0 || src_most < 0 { return E_CORRUPT; }
+    if src_most < 0 { return E_CORRUPT; }
     var p = r.p;
     var states = r.states;
-    // The last two offsets are together in one, as there are few registers. The very last is in the lower half.
-    var r12 = r.r2 as u64 << 32 | r.r1;
-    var r3 = r.r3;
+    var r1 = r.r1; var r2 = r.r2; var r3 = r.r3;
     var left = n;
     while left > 1 {
         let l = t.ll[ll_state(states)];
@@ -603,8 +603,8 @@ inline fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:
             total -= (if lb > 0 { 64 as u64 } else { 0 as u64 }) + (if mb > 0 { 64 as u64 } else { 0 as u64 });
             if total > 57 { break; }
             let after = y << code;
-            ml_value += top(after, mb);
-            ll_value += top(after << mb, lb);
+            ml_value += top(after, mb) & 0xffff;
+            ll_value += top(after << mb, lb) & 0xffff;
         }
         let ll = ll_value as! i64;
         let ml = ml_value as! i64;
@@ -625,22 +625,23 @@ inline fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:
         // An offset's bits come first, with a one above them. What kind it is does not wait for them.
         let value = (y >> 1 | (1 as u64) << 63) >> (63 - code);
         if code > 1 {
-            r3 = (r12 >> 32) as! u32;
-            r12 = r12 << 32 | (value - 3);
+            r3 = r2;
+            r2 = r1;
+            r1 = (value - 3) as! u32;
         } else {
-            let a, b, c = again(value, ll_value, (r12 & 0xffffffff) as! u32, (r12 >> 32) as! u32, r3);
-            r12 = b as u64 << 32 | a;
-            r3 = c;
+            let a, b, c = again(value, ll_value, r1, r2, r3);
+            if a == 0 { left = E_CORRUPT; break; }
+            r1 = a; r2 = b; r3 = c;
         }
-        let off = (r12 & 0xffffffff) as! i64;
+        let off = r1 as i64;
 
+        let at = at32 as i64;
+        let lit = lit32 as i64;
         let mid = at + ll;
         let end = mid + ml;
         let next = lit + ll;
         let from = mid - off;
-        // By the way that all else leaves: returning here, LLVM would do less of the above, but keep more of it around.
-        if from < 0 || from >= mid { left = E_CORRUPT; break; }
-        if end <= dst_most && next <= lit_most && next <= lit_end && mid <= end && at <= mid && lit <= next && at >= 0 && lit >= 0 {
+        if from >= 0 && from <= mid && end <= dst_most && next <= lit_most && mid <= end && at <= mid && lit <= next && at >= 0 && lit >= 0 {
             copy16(dst, at, lits, lit);
             copy16(dst, at + 16, lits, lit + 16);
             if ll > 32 {
@@ -670,20 +671,20 @@ inline fn read_and_run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:
             rest.ll = ll; rest.ml = ml; rest.off = off;
             break;
         }
-        at = end;
-        lit = next;
+        at32 = end as! u32;
+        lit32 = next as! u32;
     }
     r.p = p;
     r.states = states;
-    r.r1 = (r12 & 0xffffffff) as! u32; r.r2 = (r12 >> 32) as! u32; r.r3 = r3;
-    w.at = at; w.lit = lit;
+    r.r1 = r1; r.r2 = r2; r.r3 = r3;
+    w.at = at32; w.lit = lit32;
     return left;
 }
-simd fn run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
-    read_and_run(t, src, r, dst, lits, lit_end, w, rest, n, false)
+simd fn run(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], w: Writer&, rest: Left&, n: i64) -> i64 {
+    read_and_run(t, src, r, dst, lits, w, rest, n, false)
 }
-simd fn run_quick(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], lit_end: i64, w: Writer&, rest: Left&, n: i64) -> i64 {
-    read_and_run(t, src, r, dst, lits, lit_end, w, rest, n, true)
+simd fn run_quick(t: const Tables&, src: const u8[:], r: Reader&, dst: u8[:], lits: const u8[:], w: Writer&, rest: Left&, n: i64) -> i64 {
+    read_and_run(t, src, r, dst, lits, w, rest, n, true)
 }
 
 // --------------------------------------------------------------------------------------------------- blocks
@@ -733,10 +734,16 @@ fn sequences(src: const u8[:], from: i64, end: i64, dst: u8[:], lits: const u8[:
             | top(first << (ll_log + of_log), ml_log as! u64) << (ML_LANE + 1);
         r.p -= ll_log + of_log + ml_log;
 
+        let some = lits[..min(lits.len, lit_end + WILD)];
         var rest = Left { 0, 0, 0 };
         while n > 0 {
-            n = if fast_deposit() { run_quick(tables, src, r, dst, lits, lit_end, w, rest, n) }
-                else { run(tables, src, r, dst, lits, lit_end, w, rest, n) };
+            // What is within 2 GiB of here. The rest is for `careful`.
+            let base = max(w.at - (1 << 31), 0);
+            let near = dst[base..min(dst.len, w.at + (1 << 30))];
+            w.at -= base;
+            n = if fast_deposit() { run_quick(tables, src, r, near, some, w, rest, n) }
+                else { run(tables, src, r, near, some, w, rest, n) };
+            w.at += base;
             if n < 0 { return n; }
             if rest.off == 0 {
                 read_one(tables, src, r, rest, n == 1);
