@@ -1,0 +1,20 @@
+[package]
+name = "goosedown-web"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "goosedown, the C zstd and ruzstd in one WebAssembly module, to test and time them"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+goosedown = { path = ".." }
+ruzstd = "0.9.1"
+zstd = { version = "0.14", default-features = false }
+
+[profile.release]
+debug = false
+
+[workspace]

@@ -58,3 +58,36 @@ jobs:
           done
           echo "## $GITHUB_REF_NAME" | tee -a "$GITHUB_STEP_SUMMARY"
           ./target/release/examples/bench $ARGS silesia/* | tee -a "$GITHUB_STEP_SUMMARY"
+
+  web:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web
+      - run: rustup target add wasm32-unknown-unknown
+      # All of them with SIMD, which all browsers have, and all without.
+      - run: cargo build --release --target wasm32-unknown-unknown --target-dir target/plain
+      - run: cargo build --release --target wasm32-unknown-unknown --target-dir target/simd
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+          CFLAGS_wasm32_unknown_unknown: -msimd128
+      - name: The corpus
+        run: |
+          curl -sSfL --retry 3 -o silesia.zip https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+          mkdir silesia
+          unzip -q silesia.zip -d silesia
+      - name: Time
+        run: |
+          for v in plain simd; do
+            echo "## $v" | tee -a "$GITHUB_STEP_SUMMARY"
+            node run.mjs target/$v/wasm32-unknown-unknown/release/goosedown_web.wasm silesia/* | tee -a "$GITHUB_STEP_SUMMARY"
+          done

@@ -44,7 +44,8 @@ impl std::error::Error for Error {}
 
 fn result(n: i64) -> Result<usize, Error> {
     Err(match n {
-        0.. => return Ok(n as usize),
+        // More than there are addresses for, on a 32-bit system.
+        0.. => return usize::try_from(n).map_err(|_| Error::TooSmall),
         -1 => Error::Truncated,
         -2 => Error::Magic,
         -4 => Error::Checksum,
