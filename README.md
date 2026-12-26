@@ -23,24 +23,25 @@ as the specification says to, and the C library sometimes does not.
 
 ## How fast it is
 
-So far: not faster than the C library on Linux, a little faster on Windows, and mostly faster at reading in WebAssembly.
+So far: at reading it is about even with the C library on Linux, and faster on Windows and in WebAssembly. At writing it
+is mostly a little slower, but a little faster on Windows.
 This is its speed divided by the C library's, on one thread, so above 1 is faster. It is the geometric mean over the 12
 files of the Silesia corpus, on GitHub's machines, on 2026-12-26. The same code varies by up to 15% from run to run.
 
 | | reading | writing, level 1 | writing, level 3 |
 |---|---|---|---|
-| Linux, x86-64 | 0.87 | 0.86 | 0.96 |
-| Linux, ARM | 0.96 | 0.85 | 0.93 |
-| Windows, x86-64 | 1.04 | 1.02 | 1.08 |
+| Linux, x86-64 | 0.96 | 0.92 | 0.98 |
+| Linux, ARM | 1.02 | 0.88 | 0.90 |
+| Windows, x86-64 | 1.20 | 1.07 | 1.10 |
 
 | in Node | reading | writing, both levels |
 |---|---|---|
-| WebAssembly, on x86-64 | 0.96 | 0.98 |
-| WebAssembly with SIMD, on x86-64 | 1.10 | 0.97 |
-| WebAssembly, on ARM | 1.20 | 0.99 |
-| WebAssembly with SIMD, on ARM | 1.24 | 0.99 |
+| WebAssembly, on x86-64 | 1.16 | 1.00 |
+| WebAssembly with SIMD, on x86-64 | 1.23 | 0.98 |
+| WebAssembly, on ARM | 1.43 | 0.98 |
+| WebAssembly with SIMD, on ARM | 1.47 | 0.97 |
 
-What it writes is 0.2% to 0.3% larger than what the C library does. Outside of WebAssembly it reads 3.5 to 4 times as
+What it writes is 0.2% to 0.3% larger than what the C library does. Outside of WebAssembly it reads 3.8 to 4.7 times as
 fast as `ruzstd`, which is written in Rust.
 
 Run the `Bench` workflow for the tables behind this. To make them of your own files:
