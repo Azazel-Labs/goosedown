@@ -80,6 +80,8 @@ jobs:
           done
 
   web:
+    # Not where it is about one thing.
+    if: ${{ !inputs.args }}
     strategy:
       fail-fast: false
       matrix:
